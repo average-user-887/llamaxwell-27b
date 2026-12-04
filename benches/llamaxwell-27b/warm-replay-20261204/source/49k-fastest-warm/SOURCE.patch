@@ -1,0 +1,396 @@
+--- a/ggml-cuda.cu
++++ b/ggml-cuda.cu
+@@ -2349,7 +2349,7 @@
+ }
+ 
+ static void dense_prefill_submit(DenseN3Mirror & state, int index, const block_q4_0 * weights,
+-        const float * input, float * output, float * expanded, cublasHandle_t main_blas, cudaStream_t caller) {
++        const float * input, float * output, float * expanded, cublasHandle_t main_blas, cudaStream_t caller, int n) {
+     auto & scratch = *state.prefill;
+     DenseN3DeviceScope scope;
+     const dim3 block(128, 2);
+@@ -2363,12 +2363,12 @@
+         DENSE_N3_CUDA(cudaStreamWaitEvent(state.copy_out, scratch.returned, 0));
+     }
+     DENSE_N3_CUDA(cudaStreamWaitEvent(state.copy_out, scratch.input_ready, 0));
+-    DENSE_N3_CUDA(cudaMemcpyAsync(scratch.host_x, input, prefill_x_bytes, cudaMemcpyDeviceToHost, state.copy_out));
++    DENSE_N3_CUDA(cudaMemcpyAsync(scratch.host_x, input, prefill_x_bytes(n), cudaMemcpyDeviceToHost, state.copy_out));
+     DENSE_N3_CUDA(cudaEventRecord(scratch.host_x_ready, state.copy_out));
+ 
+     scope.select(tail_gpu, state.tail_context);
+     DENSE_N3_CUDA(cudaStreamWaitEvent(scratch.gtx_copy, scratch.host_x_ready, 0));
+-    DENSE_N3_CUDA(cudaMemcpyAsync(scratch.x, scratch.host_x, prefill_x_bytes, cudaMemcpyHostToDevice, scratch.gtx_copy));
++    DENSE_N3_CUDA(cudaMemcpyAsync(scratch.x, scratch.host_x, prefill_x_bytes(n), cudaMemcpyHostToDevice, scratch.gtx_copy));
+     DENSE_N3_CUDA(cudaEventRecord(scratch.x_ready, scratch.gtx_copy));
+     const auto * local_q4 = reinterpret_cast<const block_q4_0 *>(state.slab + static_cast<size_t>(index) * tail_bytes);
+     k_dequant_q4_0_T2<<<dim3(prefill_tail / 128, prefill_k / 256), block, 0, state.tail_work>>>(
+@@ -2379,39 +2379,47 @@
+     k_dequant_q4_0_T2<<<dim3(prefill_prefix / 128, prefill_k / 256), block, 0, caller>>>(
+             weights, expanded, prefill_k, prefill_prefix, prefill_prefix);
+     DENSE_N3_CUDA(cudaGetLastError());
+-    DENSE_PREFILL_BLAS(cublasGemmEx(main_blas, CUBLAS_OP_N, CUBLAS_OP_N, prefill_prefix, prefill_n, prefill_k,
++    DENSE_PREFILL_BLAS(cublasGemmEx(main_blas, CUBLAS_OP_N, CUBLAS_OP_N, prefill_prefix, n, prefill_k,
+             &alpha, expanded, CUDA_R_32F, prefill_prefix, input, CUDA_R_32F, prefill_k,
+             &beta, output, CUDA_R_32F, prefill_m, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_ALGO5));
+ 
+     scope.select(tail_gpu, state.tail_context);
+     DENSE_N3_CUDA(cudaStreamWaitEvent(state.tail_work, scratch.x_ready, 0));
+-    DENSE_PREFILL_BLAS(cublasGemmEx(scratch.handle, CUBLAS_OP_N, CUBLAS_OP_N, prefill_tail, prefill_n, prefill_k,
++    DENSE_PREFILL_BLAS(cublasGemmEx(scratch.handle, CUBLAS_OP_N, CUBLAS_OP_N, prefill_tail, n, prefill_k,
+             &alpha, scratch.expanded, CUDA_R_32F, prefill_tail, scratch.x, CUDA_R_32F, prefill_k,
+             &beta, scratch.y, CUDA_R_32F, prefill_tail, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_ALGO5));
+     DENSE_N3_CUDA(cudaEventRecord(scratch.computed, state.tail_work));
+     DENSE_N3_CUDA(cudaStreamWaitEvent(scratch.gtx_copy, scratch.computed, 0));
+-    DENSE_N3_CUDA(cudaMemcpyAsync(scratch.host_y, scratch.y, prefill_y_bytes, cudaMemcpyDeviceToHost, scratch.gtx_copy));
++    DENSE_N3_CUDA(cudaMemcpyAsync(scratch.host_y, scratch.y, prefill_y_bytes(n), cudaMemcpyDeviceToHost, scratch.gtx_copy));
+     DENSE_N3_CUDA(cudaEventRecord(scratch.host_y_ready, scratch.gtx_copy));
+ 
+     scope.select(main_gpu, state.main_context);
+     DENSE_N3_CUDA(cudaStreamWaitEvent(state.copy_in, scratch.host_y_ready, 0));
+     DENSE_N3_CUDA(cudaMemcpy2DAsync(output + prefill_prefix, output_pitch, scratch.host_y, output_width,
+-            output_width, prefill_n, cudaMemcpyHostToDevice, state.copy_in));
++            output_width, n, cudaMemcpyHostToDevice, state.copy_in));
+     DENSE_N3_CUDA(cudaEventRecord(scratch.returned, state.copy_in));
+     DENSE_N3_CUDA(cudaStreamWaitEvent(caller, scratch.returned, 0));
+     scratch.issued = true;
+ }
+ 
+ static DensePrefillPath dense_prefill_route(const ggml_tensor * weight, const ggml_tensor * activation,
+-        const ggml_tensor * result, int index, int cc, int algo, bool split, ggml_backend_cuda_context & ctx,
++        const ggml_tensor * result, int index, int cc, int algo, bool split, int n, int arm, ggml_backend_cuda_context & ctx,
+         cublasHandle_t blas, cudaStream_t caller, float * expanded) {
+-    if (!dense_n3_weight_shape(weight) || !dense_prefill_f32_shape(activation, prefill_n, prefill_k) ||
+-            !dense_prefill_f32_shape(result, prefill_n, prefill_m) || result->view_src || result->view_offs ||
++    if (!dense_n3_weight_shape(weight) || !dense_prefill_f32_shape(activation, n, prefill_k) ||
++            !dense_prefill_f32_shape(result, n, prefill_m) || result->view_src || result->view_offs ||
+             (reinterpret_cast<uintptr_t>(weight->data) & 15) != 0 || cc != 520 ||
+             algo != CUBLAS_GEMM_ALGO5 || split) {
+         return DensePrefillPath::shape;
+     }
+-    if (dense_prefill_arm() == 0) {
++    if (n == prefill_short_n) {
++        const auto x = reinterpret_cast<uintptr_t>(activation->data);
++        const auto y = reinterpret_cast<uintptr_t>(result->data);
++        const bool overlap = x < y ? y - x < prefill_x_bytes(n) : x - y < prefill_shadow_bytes;
++        if (result->op != GGML_OP_MUL_MAT || result->src[0] != weight || result->src[1] != activation || overlap) {
++            return DensePrefillPath::shape;
++        }
++    }
++    if (arm == 0) {
+         return DensePrefillPath::stock;
+     }
+     if (ctx.device != main_gpu || ctx.curr_stream_no != 0 || !caller) {
+@@ -2420,7 +2428,7 @@
+ 
+     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+     DENSE_N3_CUDA(cudaStreamIsCapturing(caller, &capture));
+-    dense_n3_require(capture != cudaStreamCaptureStatusInvalidated, "N1024 caller capture invalidated");
++    dense_n3_require(capture != cudaStreamCaptureStatusInvalidated, "prefill caller capture invalidated");
+     if (capture == cudaStreamCaptureStatusActive) {
+         return DensePrefillPath::capture;
+     }
+@@ -2461,10 +2469,41 @@
+         return DensePrefillPath::context;
+     }
+ 
+-    // Every failure once submission starts rejects the process. Stock may not overwrite a partial output.
+-    dense_prefill_submit(*state, index, static_cast<const block_q4_0 *>(weight->data),
+-            static_cast<const float *>(activation->data), static_cast<float *>(result->data),
+-            expanded, blas, caller);
++    auto & scratch = *state->prefill;
++    if (n == prefill_short_n && !scratch.n351_memory_checked) {
++        const size_t main_free = dense_n3_free_memory();
++        size_t tail_free = 0, tail_total = 0;
++        {
++            DenseN3DeviceScope scope;
++            scope.select(tail_gpu, state->tail_context);
++            DENSE_N3_CUDA(cudaMemGetInfo(&tail_free, &tail_total));
++        }
++        dense_n3_require(tail_free >= prefill_short_gtx_floor, "N351 dispatch GTX free-memory floor");
++        GGML_LOG_INFO("dense_n351_970 first_dispatch arm=%d main_free=%zu gtx_free=%zu\n", arm, main_free, tail_free);
++        scratch.n351_memory_checked = true;
++    }
++    const auto * q4 = static_cast<const block_q4_0 *>(weight->data);
++    const auto * input = static_cast<const float *>(activation->data);
++    auto * output = static_cast<float *>(result->data);
++    if (arm == 2) {
++        dense_n3_require(scratch.shadow && n == prefill_short_n, "N351 shadow destination");
++        // Preserve the actual stock result. The split runs on the same live activation and publishes only to scratch.
++        launch_dequant_q4_0_T2(q4, expanded, prefill_k, prefill_m, prefill_m, n, cc, caller);
++        DENSE_N3_CUDA(cudaGetLastError());
++        const float alpha = 1.0f, beta = 0.0f;
++        DENSE_PREFILL_BLAS(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, prefill_m, n, prefill_k,
++                &alpha, expanded, CUDA_R_32F, prefill_m, input, CUDA_R_32F, prefill_k,
++                &beta, output, CUDA_R_32F, prefill_m, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_ALGO5));
++        dense_prefill_submit(*state, index, q4, input, scratch.shadow, expanded, blas, caller, n);
++        DENSE_N3_CUDA(cudaMemcpyAsync(scratch.stock_words, output, prefill_shadow_bytes, cudaMemcpyDeviceToHost, caller));
++        DENSE_N3_CUDA(cudaMemcpyAsync(scratch.shadow_words, scratch.shadow, prefill_shadow_bytes, cudaMemcpyDeviceToHost, caller));
++        DENSE_N3_CUDA(cudaStreamSynchronize(caller));
++        dense_n3_require(memcmp(scratch.stock_words, scratch.shadow_words, prefill_shadow_bytes) == 0,
++                "N351 shadow output mismatch");
++        return DensePrefillPath::shadow;
++    }
++    // Every failure once submission starts rejects the process. The stock path cannot overwrite a partial output.
++    dense_prefill_submit(*state, index, q4, input, output, expanded, blas, caller, n);
+     return DensePrefillPath::joined;
+ }
+ 
+@@ -2600,14 +2639,15 @@
+                 }
+             }
+             ggml_cuda_pool_alloc<float> wt(ctx.pool(), ne00*ne01);
+-            if (dense_prefill_arm() >= 0 && ne11 == prefill_n && gate_shape) {
++            const int prefill_arm = gate_shape ? dense_prefill_arm_for_width(ne11) : -1;
++            if (prefill_arm >= 0) {
+                 const int index = dense_n3_tensor_index(src0);
+                 if (index >= 0) {
+                     const std::lock_guard<std::mutex> guard(dense_n3_mutex);
+-                    const auto path = dense_prefill_route(src0, src1, dst, index, cc, nn_algo, split,
++                    const auto path = dense_prefill_route(src0, src1, dst, index, cc, nn_algo, split, int(ne11), prefill_arm,
+                             ctx, cublas_h, main_stream, wt.get());
+-                    dense_prefill_count(main_stream, index, path);
+-                    if (path == DensePrefillPath::joined) {
++                    dense_prefill_count(main_stream, index, path, int(ne11));
++                    if (path == DensePrefillPath::joined || path == DensePrefillPath::shadow) {
+                         return;
+                     }
+                 }
+--- a/dense-n3-970.inc
++++ b/dense-n3-970.inc
+@@ -78,7 +78,12 @@
+     return out;
+ }
+ 
++int dense_n351_arm();
++
+ void dense_n3_identity(const ggml_cuda_device_info & info) {
++    if (dense_n351_arm() > 0) {
++        dense_n3_require(dense_n3_arm() == 1, "N351 requires the exact two-GPU N3 mirror");
++    }
+     if (dense_n3_arm() < 0) {
+         return;
+     }
+@@ -273,7 +278,7 @@
+                 main_attr.numRegs == 96 && tail_attr.numRegs == 96 &&
+                 main_attr.sharedSizeBytes == 0 && tail_attr.sharedSizeBytes == 0 &&
+                 main_attr.localSizeBytes == 0 && tail_attr.localSizeBytes == 0, "GTX stream, slab or native kernel attributes");
+-        if (dense_prefill_arm() == 1) {
++        if (dense_prefill_arm() == 1 || dense_n351_arm() > 0) {
+             prefill = std::make_unique<DensePrefillScratch>(main_context, tail_context, tail_work);
+         }
+         tail_free = dense_n3_free_memory();
+@@ -394,12 +399,15 @@
+ 
+ // Called only after the backend's normal successful stream synchronization.
+ void dense_n3_sync(cudaStream_t stream) {
+-    if (dense_n3_arm() < 0) {
++    if (dense_n3_arm() < 0 && dense_n351_arm() < 0) {
+         return;
+     }
+     const std::lock_guard<std::mutex> guard(dense_n3_mutex);
+     if (dense_prefill_arm() >= 0) {
+-        dense_prefill_sync(stream);
++        dense_prefill_sync(stream, prefill_n);
++    }
++    if (dense_n351_arm() >= 0) {
++        dense_prefill_sync(stream, prefill_short_n);
+     }
+     for (auto & counters : dense_n3_counts) {
+         if (counters.stream != stream) {
+--- a/dense-n1024-970.inc
++++ b/dense-n1024-970.inc
+@@ -1,15 +1,21 @@
+-// The N1024 probe shares the startup-validated N3 mirror and its two primary contexts.
++// Both prefill widths use the startup-validated N3 mirror and its two primary contexts.
+ constexpr int prefill_k = 5120;
+ constexpr int prefill_n = 1024;
++constexpr int prefill_short_n = 351;
+ constexpr int prefill_m = 17408;
+ constexpr int prefill_prefix = 15232;
+ constexpr int prefill_tail = prefill_m - prefill_prefix;
+-constexpr size_t prefill_x_bytes = prefill_k * prefill_n * sizeof(float);
+-constexpr size_t prefill_y_bytes = output_width * prefill_n;
++constexpr size_t prefill_x_bytes(int n) { return prefill_k * n * sizeof(float); }
++constexpr size_t prefill_y_bytes(int n) { return output_width * n; }
+ constexpr size_t prefill_w_bytes = prefill_k * prefill_tail * sizeof(float);
+ constexpr size_t prefill_workspace_bytes = 4 << 20;
+-static_assert(prefill_x_bytes == 20971520 && prefill_y_bytes == 8912896 &&
+-              prefill_w_bytes == 44564480 && 2 * (prefill_x_bytes + prefill_y_bytes) == 59768832);
++constexpr size_t prefill_shadow_bytes = output_pitch * prefill_short_n;
++constexpr size_t prefill_short_gtx_floor = 256000000;
++static_assert(prefill_x_bytes(prefill_n) == 20971520 && prefill_y_bytes(prefill_n) == 8912896 &&
++              prefill_w_bytes == 44564480 && 2 * (prefill_x_bytes(prefill_n) + prefill_y_bytes(prefill_n)) == 59768832);
++static_assert(prefill_x_bytes(prefill_short_n) == 7188480 && prefill_y_bytes(prefill_short_n) == 3055104 &&
++              2 * (prefill_x_bytes(prefill_short_n) + prefill_y_bytes(prefill_short_n)) == 20487168 &&
++              prefill_shadow_bytes == 24440832);
+ 
+ int dense_prefill_arm() {
+     static const int arm = [] {
+@@ -22,6 +28,33 @@
+     return arm;
+ }
+ 
++int dense_n351_arm() {
++    static const int arm = [] {
++        const char * flag = getenv("GGML_CUDA_DENSE_N351_SGEMM_970");
++        if (!flag) {
++            return -1;
++        }
++        if (strcmp(flag, "0") == 0) {
++            return 0;
++        }
++        if (strcmp(flag, "1") == 0) {
++            return 1;
++        }
++        if (strcmp(flag, "2") == 0) {
++            return 2;
++        }
++        dense_n3_reject("N351 arm must be 0 (stock), 1 (replace), or 2 (shadow)");
++    }();
++    return arm;
++}
++
++int dense_prefill_arm_for_width(int64_t n) {
++    if (n == prefill_n) {
++        return dense_prefill_arm();
++    }
++    return n == prefill_short_n ? dense_n351_arm() : -1;
++}
++
+ #define DENSE_PREFILL_BLAS(call) do { \
+     const cublasStatus_t status = (call); \
+     if (status != CUBLAS_STATUS_SUCCESS) { dense_n3_reject(#call, static_cast<int>(status)); } \
+@@ -45,22 +78,36 @@
+     cudaEvent_t host_y_ready = nullptr;
+     cudaEvent_t returned = nullptr;
+     bool issued = false;
++    bool n351_memory_checked = false;
++    float * shadow = nullptr;
++    char * shadow_words = nullptr;
++    char * stock_words = nullptr;
+ 
+     DensePrefillScratch(CUcontext main_context, CUcontext tail_context, cudaStream_t tail_work)
+         : main_context(main_context), tail_context(tail_context) {
+         const int64_t start = ggml_time_us();
++        const int n = dense_prefill_arm() == 1 ? prefill_n : prefill_short_n;
++        const size_t x_bytes = prefill_x_bytes(n);
++        const size_t y_bytes = prefill_y_bytes(n);
+         DenseN3DeviceScope scope;
+         scope.select(main_gpu, main_context);
+-        DENSE_N3_CUDA(cudaHostAlloc(&host_x, prefill_x_bytes, cudaHostAllocPortable));
+-        DENSE_N3_CUDA(cudaHostAlloc(&host_y, prefill_y_bytes, cudaHostAllocPortable));
++        if (dense_n351_arm() == 2) {
++            dense_n3_require(dense_n3_free_memory() >= floor_bytes + prefill_shadow_bytes, "N351 shadow allocation runway");
++            DENSE_N3_CUDA(cudaMalloc(&shadow, prefill_shadow_bytes));
++            DENSE_N3_CUDA(cudaHostAlloc(&shadow_words, prefill_shadow_bytes, cudaHostAllocPortable));
++            DENSE_N3_CUDA(cudaHostAlloc(&stock_words, prefill_shadow_bytes, cudaHostAllocPortable));
++            dense_n3_require(dense_n3_pointer(shadow, main_gpu, main_context), "N351 shadow output owner");
++        }
++        DENSE_N3_CUDA(cudaHostAlloc(&host_x, x_bytes, cudaHostAllocPortable));
++        DENSE_N3_CUDA(cudaHostAlloc(&host_y, y_bytes, cudaHostAllocPortable));
+         DENSE_N3_CUDA(cudaEventCreateWithFlags(&input_ready, cudaEventDisableTiming));
+         DENSE_N3_CUDA(cudaEventCreateWithFlags(&host_x_ready, cudaEventDisableTiming));
+         DENSE_N3_CUDA(cudaEventCreateWithFlags(&returned, cudaEventDisableTiming));
+         scope.select(tail_gpu, tail_context);
+-        dense_n3_require(dense_n3_free_memory() >= floor_bytes + prefill_x_bytes + prefill_y_bytes +
+-                prefill_w_bytes + prefill_workspace_bytes, "N1024 GTX allocation runway");
+-        DENSE_N3_CUDA(cudaMalloc(&x, prefill_x_bytes));
+-        DENSE_N3_CUDA(cudaMalloc(&y, prefill_y_bytes));
++        dense_n3_require(dense_n3_free_memory() >= floor_bytes + x_bytes + y_bytes +
++                prefill_w_bytes + prefill_workspace_bytes, "prefill GTX allocation runway");
++        DENSE_N3_CUDA(cudaMalloc(&x, x_bytes));
++        DENSE_N3_CUDA(cudaMalloc(&y, y_bytes));
+         DENSE_N3_CUDA(cudaMalloc(&expanded, prefill_w_bytes));
+         DENSE_N3_CUDA(cudaMalloc(&workspace, prefill_workspace_bytes));
+         DENSE_N3_CUDA(cudaStreamCreateWithFlags(&gtx_copy, cudaStreamNonBlocking));
+@@ -75,9 +122,18 @@
+                 dense_n3_pointer(x, tail_gpu, tail_context) && dense_n3_pointer(y, tail_gpu, tail_context) &&
+                 dense_n3_pointer(expanded, tail_gpu, tail_context), "N1024 GTX stream or allocation ownership");
+         const size_t gtx_free = dense_n3_free_memory();
+-        GGML_LOG_INFO("dense_n1024_970 scratch setup_us=%" PRId64 " pinned_bytes=%zu gtx_bytes=%zu gtx_free=%zu\n",
+-                ggml_time_us() - start, prefill_x_bytes + prefill_y_bytes,
+-                prefill_x_bytes + prefill_y_bytes + prefill_w_bytes + prefill_workspace_bytes, gtx_free);
++        if (n == prefill_n) {
++            GGML_LOG_INFO("dense_n1024_970 scratch setup_us=%" PRId64 " pinned_bytes=%zu gtx_bytes=%zu gtx_free=%zu\n",
++                    ggml_time_us() - start, x_bytes + y_bytes,
++                    x_bytes + y_bytes + prefill_w_bytes + prefill_workspace_bytes, gtx_free);
++        }
++        if (dense_n351_arm() > 0) {
++            const size_t shadow_bytes = shadow ? prefill_shadow_bytes : 0;
++            GGML_LOG_INFO("dense_n351_970 scratch arm=%d capacity=%d setup_us=%" PRId64 " pinned_bytes=%zu gtx_bytes=%zu"
++                    " gtx_free=%zu shadow_main_bytes=%zu\n", dense_n351_arm(), n, ggml_time_us() - start,
++                    x_bytes + y_bytes + 2 * shadow_bytes, x_bytes + y_bytes + prefill_w_bytes + prefill_workspace_bytes,
++                    gtx_free, shadow_bytes);
++        }
+     }
+ 
+     ~DensePrefillScratch() {
+@@ -100,19 +156,26 @@
+         DENSE_N3_CUDA(cudaEventDestroy(returned));
+         DENSE_N3_CUDA(cudaFreeHost(host_x));
+         DENSE_N3_CUDA(cudaFreeHost(host_y));
++        if (shadow) {
++            DENSE_N3_CUDA(cudaFreeHost(stock_words));
++            DENSE_N3_CUDA(cudaFreeHost(shadow_words));
++            DENSE_N3_CUDA(cudaFree(shadow));
++        }
+     }
+ };
+ 
+-enum class DensePrefillPath { stock, joined, shape, owner, stream, capture, context, count };
++enum class DensePrefillPath { stock, joined, shape, owner, stream, capture, context, shadow, count };
+ struct DensePrefillCounts {
+     cudaStream_t stream = nullptr;
+     std::array<unsigned, static_cast<size_t>(DensePrefillPath::count)> routes{};
+     std::array<unsigned, 2 * layers> weights{};
+ };
+ std::array<DensePrefillCounts, 16> dense_prefill_counts{};
++std::array<DensePrefillCounts, 16> dense_n351_counts{};
+ 
+-void dense_prefill_count(cudaStream_t stream, int index, DensePrefillPath path) {
+-    for (auto & counts : dense_prefill_counts) {
++void dense_prefill_count(cudaStream_t stream, int index, DensePrefillPath path, int n) {
++    auto & counts_by_stream = n == prefill_n ? dense_prefill_counts : dense_n351_counts;
++    for (auto & counts : counts_by_stream) {
+         if (!counts.stream || counts.stream == stream) {
+             counts.stream = stream;
+             ++counts.routes[static_cast<size_t>(path)];
+@@ -120,12 +183,13 @@
+             return;
+         }
+     }
+-    dense_n3_reject("unexpected number of N1024 CUDA streams");
++    dense_n3_reject("unexpected number of prefill CUDA streams");
+ }
+ 
+ // Call only after native synchronization, so joined counts report completed copies.
+-void dense_prefill_sync(cudaStream_t stream) {
+-    for (auto & counts : dense_prefill_counts) {
++void dense_prefill_sync(cudaStream_t stream, int n) {
++    auto & counts_by_stream = n == prefill_n ? dense_prefill_counts : dense_n351_counts;
++    for (auto & counts : counts_by_stream) {
+         if (counts.stream != stream) {
+             continue;
+         }
+@@ -137,9 +201,18 @@
+             per_weight += std::to_string(count);
+         }
+         const auto & route = counts.routes;
+-        GGML_LOG_INFO("dense_n1024_970 synced arm=%d stock=%u joined=%u shape=%u owner=%u stream=%u capture=%u context=%u"
+-                " staging_bytes=%zu weights=%s\n", dense_prefill_arm(), route[0], route[1], route[2], route[3],
+-                route[4], route[5], route[6], route[1] * 2 * (prefill_x_bytes + prefill_y_bytes), per_weight.c_str());
++        const size_t bytes_per_join = 2 * (prefill_x_bytes(n) + prefill_y_bytes(n));
++        if (n == prefill_n) {
++            GGML_LOG_INFO("dense_n1024_970 synced arm=%d stock=%u joined=%u shape=%u owner=%u stream=%u capture=%u context=%u"
++                    " staging_bytes=%zu weights=%s\n", dense_prefill_arm(), route[0], route[1], route[2], route[3],
++                    route[4], route[5], route[6], route[1] * bytes_per_join, per_weight.c_str());
++        } else {
++            GGML_LOG_INFO("dense_n351_970 synced arm=%d stock=%u joined=%u shape=%u owner=%u stream=%u capture=%u context=%u"
++                    " shadow=%u staging_bytes=%zu compared_words=%zu weights=%s\n",
++                    dense_n351_arm(), route[0] + route[7], route[1], route[2], route[3], route[4], route[5], route[6],
++                    route[7], (route[1] + route[7]) * bytes_per_join,
++                    route[7] * (prefill_shadow_bytes / sizeof(float)), per_weight.c_str());
++        }
+         counts = {};
+         return;
+     }

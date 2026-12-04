@@ -1,0 +1,69 @@
+{
+  "schema": "archived-warm-replay-v1",
+  "device": ["Quadro M6000 24 GB", "GeForce GTX 970"],
+  "model": "Qwen3.8 27B dense Q4_0-head4 with MTP",
+  "runtime_manifest": "profiles.json",
+  "benchmarks_rerun_for_release": false,
+  "trials": [
+    {
+      "profile": "59k-prefill",
+      "type": "separate-lease shipped-to-tuned",
+      "positions": 59616, "cached": 49152, "fresh": 10464,
+      "visible_bytes_equal": 93, "completion_tokens": 40, "mtp_accepted": 25, "mtp_offered": 28,
+      "stop": "native EOS", "ordered_generated_ids": null,
+      "shipped": {"prefill_s": 164.578928, "request_wall_s": 166.386174},
+      "candidate": {"prefill_s": 147.577058, "request_wall_s": 149.280805},
+      "same_library_width_control": {
+        "four": {"prefill_s": 150.009924, "request_wall_s": 151.710955},
+        "six": {"prefill_s": 147.577058, "request_wall_s": 149.280805}
+      },
+      "scope": "One request per arm. Full recurrent gate with the later allocation order was held after a 184.018-second diagnostic. Qualified restoration employed an independent verifier after an idle-footprint reading differed by 2 MiB."
+    },
+    {
+      "profile": "54k-prefill-generation",
+      "type": "separate-lease shipped-to-tuned",
+      "positions": 54152, "cached": 49152, "fresh": 5000,
+      "visible_bytes_equal": 107, "completion_tokens": 50, "mtp_accepted": 33, "mtp_offered": 34,
+      "stop": "native EOS", "ordered_generated_ids": null,
+      "shipped": {"prefill_s": 77.931098, "generation_s": 2.040346, "request_wall_s": 80.063310},
+      "candidate": {"prefill_s": 69.165154, "generation_s": 1.869582, "request_wall_s": 71.104487},
+      "dispatch": {"aliased_attention_joins": 64, "local_qk_replacements": 272, "fallbacks": 0},
+      "stock_authoritative_shadow": {"prefill_fp32_words_equal": 100663296, "generation_fp32_words_equal": 126277632, "generation_guards_equal": 408}
+    },
+    {
+      "profile": "49k-fastest-warm",
+      "type": "one warm observation per profile, separate leases",
+      "positions": 49510, "cached": 49152, "fresh": 358,
+      "visible_bytes_equal": 415, "completion_tokens": 108, "mtp_accepted": 72, "mtp_offered": 72,
+      "stop": "native EOS", "ordered_generated_ids": null,
+      "shipped": {"warm_wall_s": 10.800312},
+      "candidate": {"warm_wall_s": 10.077796, "warm_prefill_s": 6.375457, "warm_generation_s": 3.638992},
+      "same_library_n351_off_warm": {"wall_s": 10.308652, "prefill_s": 6.609461, "generation_s": 3.637840},
+      "dispatch": {"n351_joins": 130, "local_qk_replacements": 576, "recurrent_gate_publications": 1776}
+    },
+    {
+      "profile": "49k-faster-first",
+      "type": "one first and one warm observation per profile, separate leases",
+      "positions": 49510, "cached": 49152, "fresh": 358,
+      "visible_bytes_equal": 415, "completion_tokens": 108, "mtp_accepted": 72, "mtp_offered": 72,
+      "stop": "native EOS", "ordered_generated_ids": null,
+      "shipped": {"startup_s": 13.606581, "first_wall_s": 11.133410, "warm_wall_s": 10.800312, "startup_through_first_s": 26.183962, "warm_restore_plus_wall_s": 12.367978},
+      "candidate": {"startup_s": 20.987094, "first_wall_s": 10.550962, "warm_wall_s": 10.200521, "startup_through_first_s": 33.176764, "warm_restore_plus_wall_s": 11.751503},
+      "projected_total_turns_to_crossover": 13,
+      "dispatch": {"n351_joins_per_turn": 130, "local_qk_replacements_per_turn": 576, "original_recurrent_gates_per_turn": 1776, "fallbacks": 0}
+    }
+  ],
+  "companion_gtx970": {
+    "scope": "Independent smaller-model benchmark receipt from the sprint, with a different archived runtime",
+    "model": "Qwen3.5-2B", "positions": 27800, "cached": 21879, "fresh": 5921,
+    "ordered_generated_ids_equal": 79, "visible_bytes_equal": 142, "stop": "ordinary EOS",
+    "shipped": {"prefill_tok_s": 499.690, "generation_tok_s": 26.955, "wall_s": 14.796189},
+    "candidate": {"prefill_tok_s": 528.317, "generation_tok_s": 53.679, "wall_s": 12.721210}
+  },
+  "provenance": {
+    "operator": "Owner-authorized local campaign. Individual lab identities withheld.",
+    "implementation_and_benchmarks": "OpenAI GPT-6.2 Sol for the recorded final Dense27 cards. Other exact versions unknown.",
+    "design": "OpenAI GPT-6.2 Astra investigated attention allocation and stock-gate composition in the recorded final cards.",
+    "publication": "OpenAI Codex prepared the sanitized archive and static checks. Independent release review is pending."
+  }
+}
