@@ -1,0 +1,3107 @@
+--- /dev/null
++++ b/dense-fa-3plus1-shadow.cuh
+@@ -0,0 +1,882 @@
++// Private c594 Dense27 Hermes shadow and opt-in joined replacement.
++namespace dense_fa_3plus1 {
++
++constexpr int nq = 1024, heads = 24, kv_heads = 4, group = 3;
++constexpr int nk = 54272, nk_r52480 = 52480, nk_r51456 = 51456, nk_r50432 = 50432;
++constexpr int nk_r55552 = 55552, nk_r58624 = 58624;
++constexpr int dim = 256, queries_per_group = heads / kv_heads, chunk = 4096;
++constexpr size_t q4_group = 144, q4_pitch = kv_heads * q4_group;
++constexpr size_t heldout_cache_slots = 131072;
++constexpr size_t fp16_kv_pitch = kv_heads * dim * sizeof(half);
++constexpr size_t group_width = queries_per_group * dim;
++constexpr size_t q_pitch = heads * dim * sizeof(half), q_row = group_width * sizeof(half);
++constexpr size_t o_pitch = heads * dim * sizeof(float), o_row = group_width * sizeof(float);
++constexpr size_t words = size_t(nq) * heads * dim, out_bytes = words * sizeof(float);
++constexpr size_t score_words = size_t(queries_per_group) * nq * chunk;
++constexpr size_t packed_queries = size_t(nq) * q_row;
++constexpr size_t inbound = size_t(nq) * o_row;
++// The dispatch widths share an arena sized independently of the original dispatch key.
++struct Width {
++    int keys;
++    const char * log_name;
++    bool strict = false;
++
++    constexpr size_t raw() const { return size_t(keys) * q4_group; }
++    constexpr size_t mask() const { return size_t(nq) * keys * sizeof(half); }
++    constexpr size_t outbound() const { return packed_queries + 2 * raw() + mask(); }
++    constexpr size_t charge() const { return 2 * (outbound() + inbound); }
++};
++constexpr Width width_r54272{nk, "dense_fa_3plus1"};
++constexpr Width width_r52480{nk_r52480, "dense_fa_3plus1_r52480"};
++constexpr Width width_r51456{nk_r51456, "dense_fa_3plus1_r51456", true};
++constexpr Width width_r50432{nk_r50432, "dense_fa_3plus1_r50432", true};
++constexpr Width width_r55552{nk_r55552, "dense_fa_3plus1_r55552", true};
++constexpr Width width_r58624{nk_r58624, "dense_fa_3plus1_r58624", true};
++constexpr size_t outbound = width_r54272.outbound(), mask_bytes = width_r54272.mask();
++constexpr size_t workspace_bytes = 4 << 20, guard = 256;
++constexpr size_t main_floor = 500000000, remote_floor = 256000000;
++static_assert(words == 6291456 && outbound == 129925120 && inbound == 6291456 && width_r54272.charge() == 272433152);
++static_assert(width_r52480.outbound() == 125739008 && width_r52480.charge() == 264060928);
++static_assert(width_r52480.outbound() <= outbound && width_r52480.mask() <= mask_bytes);
++static_assert(nk == 13 * chunk + 1024 && nk_r52480 == 12 * chunk + 3328);
++static_assert(nk_r51456 == 12 * chunk + 2304 && width_r51456.charge() == 259276800);
++static_assert(nk_r50432 == 12 * chunk + 1280 && width_r50432.charge() == 254492672);
++
++static_assert(nk_r55552 == 13 * chunk + 2304 && width_r55552.raw() == 7999488 &&
++    width_r55552.mask() == 113770496 && width_r55552.outbound() == 132915200 &&
++    width_r55552.charge() == 278413312);
++
++static_assert(nk_r58624 == 14 * chunk + 1280 && width_r58624.raw() == 8441856 &&
++    width_r58624.mask() == 120061952 && width_r58624.outbound() == 140091392 &&
++    width_r58624.charge() == 292765696);
++
++constexpr char visibility[] = "GPU-00000000-0000-0000-0000-000000000001,GPU-00000000-0000-0000-0000-000000000002";
++constexpr unsigned char uuids[2][16] = {
++    {0x68, 0x4f, 0x5e, 0x72, 0xce, 0x85, 0x7b, 0x4f, 0xe4, 0xf6, 0x2d, 0xdd, 0xdd, 0xd6, 0xe6, 0x0e},
++    {0x96, 0x94, 0xc0, 0xb5, 0xf0, 0x5f, 0x1d, 0x7d, 0xab, 0xd4, 0x96, 0xd4, 0x58, 0xae, 0x9b, 0x7c},
++};
++
++__attribute__((visibility("hidden"))) bool enter_without_capture();
++__attribute__((visibility("hidden"))) void leave_without_capture();
++__attribute__((visibility("hidden"))) void close(ggml_backend_cuda_context *);
++
++[[noreturn]] static void reject(const char * where, int status = 0) {
++    fprintf(stderr, "dense_fa_3plus1 rejected=%s status=%d\n", where, status);
++    fflush(stderr);
++    std::_Exit(97);
++}
++
++static bool flag(const char * key, const char * value) {
++    const char * actual = getenv(key);
++    return actual && strcmp(actual, value) == 0;
++}
++
++#define DENSE_FA_SHADOW_CHECK(call) do { \
++    const auto status = (call); \
++    if (status != 0) reject(#call, static_cast<int>(status)); \
++} while (false)
++
++static void require(bool valid, const char * where) {
++    if (!valid) reject(where);
++}
++
++enum class Mode { off, shadow, replace };
++
++static Mode r55552_mode() {
++    static const Mode configured = [] {
++        if (flag("GGML_CUDA_DENSE_FA_3PLUS1_R55552_SHADOW", "1")) return Mode::shadow;
++        return flag("GGML_CUDA_DENSE_FA_3PLUS1_R55552_REPLACE", "1") ? Mode::replace : Mode::off;
++    }();
++    return configured;
++}
++
++static Mode r58624_mode() {
++    static const Mode configured = [] {
++        if (flag("GGML_CUDA_DENSE_FA_3PLUS1_R58624_SHADOW", "1")) return Mode::shadow;
++        return flag("GGML_CUDA_DENSE_FA_3PLUS1_R58624_REPLACE", "1") ? Mode::replace : Mode::off;
++    }();
++    return configured;
++}
++
++static bool heldout_width(int64_t keys) {
++    return keys == nk_r55552 || keys == nk_r58624;
++}
++
++static Mode selected_mode(const ggml_tensor * q, const ggml_tensor * k) {
++    static const Mode configured = [] {
++        if (flag("GGML_CUDA_DENSE_FA_3PLUS1_SHADOW", "1")) return Mode::shadow;
++        return flag("GGML_CUDA_DENSE_FA_3PLUS1_REPLACE", "1") ? Mode::replace : Mode::off;
++    }();
++    if (q->ne[1] == nq && k->ne[1] == nk_r52480) {
++        static const Mode configured_r52480 = [] {
++            if (flag("GGML_CUDA_DENSE_FA_3PLUS1_R52480_SHADOW", "1")) return Mode::shadow;
++            return flag("GGML_CUDA_DENSE_FA_3PLUS1_R52480_REPLACE", "1") ? Mode::replace : Mode::off;
++        }();
++        return configured_r52480;
++    }
++    if (q->ne[1] != nq) return Mode::off;
++    if (k->ne[1] == nk_r55552) return r55552_mode();
++    if (k->ne[1] == nk_r58624) return r58624_mode();
++    if (k->ne[1] == nk_r51456) {
++        static const Mode configured_r51456 = [] {
++            if (flag("GGML_CUDA_DENSE_FA_3PLUS1_R51456_SHADOW", "1")) return Mode::shadow;
++            return flag("GGML_CUDA_DENSE_FA_3PLUS1_R51456_REPLACE", "1") ? Mode::replace : Mode::off;
++        }();
++        return configured_r51456;
++    }
++    if (k->ne[1] == nk_r50432) {
++        static const Mode configured_r50432 = [] {
++            if (flag("GGML_CUDA_DENSE_FA_3PLUS1_R50432_SHADOW", "1")) return Mode::shadow;
++            return flag("GGML_CUDA_DENSE_FA_3PLUS1_R50432_REPLACE", "1") ? Mode::replace : Mode::off;
++        }();
++        return configured_r50432;
++    }
++    return k->ne[1] == nk ? configured : Mode::off;
++}
++
++static const Width * exact_width(int64_t keys) {
++    switch (keys) {
++        case nk: return &width_r54272;
++        case nk_r52480: return &width_r52480;
++        case nk_r51456: return &width_r51456;
++        case nk_r50432: return &width_r50432;
++        case nk_r55552: return &width_r55552;
++        case nk_r58624: return &width_r58624;
++        default: return nullptr;
++    }
++}
++
++static bool packed_kv(const ggml_tensor * tensor, const size_t expanded[4], int keys) {
++    return tensor->data && tensor->type == GGML_TYPE_Q4_0 &&
++        tensor->ne[0] == dim && tensor->ne[1] == keys && tensor->ne[2] == kv_heads && tensor->ne[3] == 1 &&
++        tensor->nb[0] == 18 && tensor->nb[1] == q4_pitch && tensor->nb[2] == q4_group &&
++        ggml_is_contiguously_allocated(tensor) && expanded[1] == fp16_kv_pitch && expanded[2] == dim * sizeof(half);
++}
++
++static bool exact_layout(const ggml_tensor * dst, const size_t kb[4], const size_t vb[4],
++        float scale, bool s16, int kc, const Width & width) {
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    const auto * v = dst->src[2];
++    const auto * mask = dst->src[3];
++    const bool aliases = v->view_src && (v->view_src == k || (v->view_src == k->view_src && v->view_offs == k->view_offs));
++    return dst->op == GGML_OP_FLASH_ATTN_EXT && dst->data && dst->type == GGML_TYPE_F32 &&
++        dst->ne[0] == dim && dst->ne[1] == heads && dst->ne[2] == nq && dst->ne[3] == 1 &&
++        ggml_is_contiguous(dst) && !dst->src[4] && !s16 && kc == chunk && scale == 0.0625f &&
++        q->data && q->type == GGML_TYPE_F32 && q->ne[0] == dim && q->ne[1] == nq && q->ne[2] == heads &&
++        q->ne[3] == 1 && q->nb[0] == sizeof(float) && !aliases && k->data != v->data &&
++        packed_kv(k, kb, width.keys) && packed_kv(v, vb, width.keys) && mask && mask->data && mask->type == GGML_TYPE_F16 &&
++        mask->ne[0] == width.keys && mask->ne[1] == nq && mask->ne[2] == 1 && mask->ne[3] == 1 &&
++        mask->nb[1] == width.keys * sizeof(half) && ggml_is_contiguous(mask);
++}
++
++// GGML flattens view_src to the named backing cache tensor. Both K and V
++// names must identify the same target layer.
++static int cache_layer(const ggml_tensor * tensor, const char * prefix) {
++    if (!tensor->view_src) return -1;
++    const char * p = tensor->view_src->name;
++    while (*prefix && *p == *prefix) {
++        ++p;
++        ++prefix;
++    }
++    if (*prefix || *p < '0' || *p > '9') return -1;
++    if (*p == '0' && p[1]) return -1;
++    int layer = 0;
++    while (*p >= '0' && *p <= '9' && layer <= 63) layer = layer * 10 + (*p++ - '0');
++    return *p == '\0' && layer <= 63 ? layer : -1;
++}
++
++static int heldout_layer(const ggml_tensor * dst) {
++    const int layer = cache_layer(dst->src[1], "cache_k_l");
++    return layer >= 3 && layer % 4 == 3 && layer == cache_layer(dst->src[2], "cache_v_l") ? layer : -1;
++}
++
++static bool exact_heldout(const ggml_tensor * dst, const size_t kb[4], const size_t vb[4],
++        float scale, bool s16, int kc, bool use_mask_zero, const Width & width) {
++    if (use_mask_zero || !exact_layout(dst, kb, vb, scale, s16, kc, width) || heldout_layer(dst) < 0) {
++        return false;
++    }
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    const auto * v = dst->src[2];
++    const auto q_head = dim * sizeof(float);
++    const auto q_token = heads * q_head;
++    return q->nb[1] == q_token && q->nb[2] == q_head && q->nb[3] == nq * q_token &&
++        k->nb[3] == v->nb[3] && k->nb[3] == k->view_src->nb[2] && v->nb[3] == v->view_src->nb[2] &&
++        k->nb[3] == heldout_cache_slots * q4_pitch && kb[3] == vb[3] &&
++        kb[3] == (k->nb[3] / 18) * 32 * sizeof(half);
++}
++
++static void witness_heldout_shape(const ggml_tensor * dst, const size_t kb[4], const size_t vb[4],
++        float scale, bool s16, int kc, bool use_mask_zero) {
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    if (q->ne[1] != nq || (r55552_mode() != Mode::shadow && r58624_mode() != Mode::shadow)) return;
++
++    const int layer = heldout_layer(dst);
++    if (layer < 0) return;
++    const auto keys = static_cast<long long>(k->ne[1]);
++    fprintf(stderr, "dense_fa_heldout_exposure n=1024 keys=%lld layer=%d\n", keys, layer);
++    if (!heldout_width(keys)) return;
++    const auto * width = exact_width(keys);
++    const auto * v = dst->src[2];
++    const auto * mask = dst->src[3];
++    fprintf(stderr, "dense_fa_heldout_layout keys=%lld layer=%d exact=%d kc=%d scale=%a score=%s softmax=%s"
++        " sink=%d raw_alias=%d\n", keys, layer, int(exact_heldout(dst, kb, vb, scale, s16, kc, use_mask_zero, *width)),
++        kc, double(scale), s16 ? "f16" : "f32", use_mask_zero ? "mask_zero" : "ordinary",
++        int(dst->src[4] != nullptr), int(k->data == v->data || k->view_src == v->view_src));
++    const ggml_tensor * tensors[] = {q, k, v, mask, dst};
++    const char * roles[] = {"q", "k", "v", "mask", "dst"};
++    for (int i = 0; i < 5; ++i) {
++        const auto * t = tensors[i];
++        if (!t) {
++            fprintf(stderr, "dense_fa_heldout_tensor keys=%lld layer=%d role=%s absent=1\n", keys, layer, roles[i]);
++            continue;
++        }
++        fprintf(stderr, "dense_fa_heldout_tensor keys=%lld layer=%d role=%s type=%d ne=%lld,%lld,%lld,%lld nb=%zu,%zu,%zu,%zu\n",
++            keys, layer, roles[i], int(t->type), static_cast<long long>(t->ne[0]), static_cast<long long>(t->ne[1]),
++            static_cast<long long>(t->ne[2]), static_cast<long long>(t->ne[3]), t->nb[0], t->nb[1], t->nb[2], t->nb[3]);
++    }
++    fprintf(stderr, "dense_fa_heldout_expanded keys=%lld layer=%d k=%zu,%zu,%zu v=%zu,%zu,%zu\n",
++        keys, layer, kb[1], kb[2], kb[3], vb[1], vb[2], vb[3]);
++}
++
++static bool gated_return(const Width & width, const char * reason) {
++    fprintf(stderr, "%s %s=%s\n", width.log_name, width.strict ? "rejected" : "fallback", reason);
++    if (width.strict) reject(reason);
++    return false;
++}
++
++struct __attribute__((visibility("hidden"))) DeviceScope {
++    int device = -1;
++    CUcontext context = nullptr;
++
++    DeviceScope() {
++        DENSE_FA_SHADOW_CHECK(cudaGetDevice(&device));
++        DENSE_FA_SHADOW_CHECK(cuCtxGetCurrent(&context));
++    }
++
++    ~DeviceScope() {
++        DENSE_FA_SHADOW_CHECK(cudaSetDevice(device));
++        CUcontext current = nullptr;
++        DENSE_FA_SHADOW_CHECK(cuCtxGetCurrent(&current));
++        if (current != context) DENSE_FA_SHADOW_CHECK(cuCtxSetCurrent(context));
++    }
++};
++
++static CUcontext primary(int device) {
++    CUcontext current = nullptr, expected = nullptr;
++    DENSE_FA_SHADOW_CHECK(cudaSetDevice(device));
++    DENSE_FA_SHADOW_CHECK(cuCtxGetCurrent(&current));
++    DENSE_FA_SHADOW_CHECK(cuDevicePrimaryCtxRetain(&expected, device));
++    DENSE_FA_SHADOW_CHECK(cuDevicePrimaryCtxRelease(device));
++    require(current && current == expected, "CUDA primary context");
++    return current;
++}
++
++static void device_on(int device, CUcontext expected) {
++    DENSE_FA_SHADOW_CHECK(cudaSetDevice(device));
++    CUcontext actual = nullptr;
++    DENSE_FA_SHADOW_CHECK(cuCtxGetCurrent(&actual));
++    require(actual == expected, "CUDA context changed");
++}
++
++static bool identity(const ggml_backend_cuda_context & ctx) {
++    const auto & info = ggml_cuda_info();
++    if (ctx.device != 0 || info.physical_device_count != 2 || info.device_count != 1 ||
++            info.devices[0].physical_device != 0 || info.devices[0].cc != 520 ||
++            !flag("CUDA_VISIBLE_DEVICES", visibility) || !flag("GGML_CUDA_DEVICES", "1") ||
++            !flag("GGML_CUDA_DENSE_N3_GLU_970", "1") || !flag("GGML_CUDA_DENSE_N1024_SGEMM_970", "1") ||
++            !flag("GGML_CUDA_FA_GEMM", "1") || getenv("GGML_CUDA_P2P") || getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") ||
++            getenv("GGML_CUDA_MAXWELL_GRAPHS")) return false;
++    for (int device = 0; device < 2; ++device) {
++        cudaDeviceProp prop{};
++        int peer = -1;
++        DENSE_FA_SHADOW_CHECK(cudaGetDeviceProperties(&prop, device));
++        DENSE_FA_SHADOW_CHECK(cudaDeviceCanAccessPeer(&peer, device, 1 - device));
++        if (prop.major != 5 || prop.minor != 2 || prop.warpSize != 32 || peer != 0 ||
++                prop.multiProcessorCount != (device == 0 ? 24 : 13) ||
++                memcmp(prop.uuid.bytes, uuids[device], sizeof(uuids[device]))) return false;
++    }
++    return true;
++}
++
++enum class PointerOwner { rejected, legacy, vmm };
++
++struct Operand {
++    const char * name;
++    const void * address;
++    const ggml_cuda_pool * pool = nullptr;
++    size_t allocated_bytes = 0;
++    size_t required_bytes = 0;
++};
++
++template <class T>
++static Operand pool_operand(const char * name, const ggml_cuda_pool_alloc<T> & allocation, size_t count) {
++    return {name, allocation.ptr, allocation.pool, allocation.actual_size, count * sizeof(T)};
++}
++
++static PointerOwner pointer_fallback(const Operand & operand, const char * branch, const char * field, int status = 0) {
++    fprintf(stderr, "dense_fa_3plus1 fallback=pointer operand=%s branch=%s field=%s status=%d\n",
++        operand.name, branch, field, status);
++    return PointerOwner::rejected;
++}
++
++static PointerOwner main_pointer(const Operand & operand, CUcontext expected,
++        const ggml_cuda_pool * current_pool, bool current_pool_is_vmm) {
++    const auto address = reinterpret_cast<CUdeviceptr>(operand.address);
++    if (!address) return pointer_fallback(operand, "common", "null");
++    if (address & 127) return pointer_fallback(operand, "common", "alignment");
++    const bool live_pool_operand = operand.required_bytes != 0;
++    if (live_pool_operand && (!current_pool || operand.pool != current_pool)) {
++        return pointer_fallback(operand, "pool", "provenance");
++    }
++    if (live_pool_operand && operand.allocated_bytes < operand.required_bytes) {
++        return pointer_fallback(operand, "pool", "extent");
++    }
++    CUcontext context = nullptr;
++    const CUresult context_status = cuPointerGetAttribute(&context, CU_POINTER_ATTRIBUTE_CONTEXT, address);
++    if (context) {
++        if (context_status != CUDA_SUCCESS) return pointer_fallback(operand, "legacy", "context_query", context_status);
++        if (context != expected) return pointer_fallback(operand, "legacy", "context_mismatch");
++        int ordinal = -1;
++        unsigned int memory = 0, managed = 1;
++        auto status = cuPointerGetAttribute(&ordinal, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, address);
++        if (status != CUDA_SUCCESS) return pointer_fallback(operand, "legacy", "device_query", status);
++        if (ordinal != 0) return pointer_fallback(operand, "legacy", "device_mismatch");
++        status = cuPointerGetAttribute(&memory, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, address);
++        if (status != CUDA_SUCCESS) return pointer_fallback(operand, "legacy", "memory_query", status);
++        if (memory != CU_MEMORYTYPE_DEVICE) return pointer_fallback(operand, "legacy", "memory_type");
++        status = cuPointerGetAttribute(&managed, CU_POINTER_ATTRIBUTE_IS_MANAGED, address);
++        if (status != CUDA_SUCCESS) return pointer_fallback(operand, "legacy", "managed_query", status);
++        if (managed) return pointer_fallback(operand, "legacy", "managed_memory");
++        return PointerOwner::legacy;
++    }
++    if (context_status != CUDA_SUCCESS && context_status != CUDA_ERROR_INVALID_VALUE) {
++        return pointer_fallback(operand, "legacy", "context_query", context_status);
++    }
++    if (!live_pool_operand || !current_pool_is_vmm) {
++        return pointer_fallback(operand, "legacy", "context_absent", context_status);
++    }
++
++    // This is a live suballocation of the context's own CUDA VMM pool. The pool
++    // maps all its backing extents on physical device 0 with read/write access.
++    CUmemGenericAllocationHandle handle{};
++    auto status = cuMemRetainAllocationHandle(&handle, const_cast<void *>(operand.address));
++    if (status != CUDA_SUCCESS) return pointer_fallback(operand, "vmm", "retain", status);
++    CUmemAllocationProp properties{};
++    status = cuMemGetAllocationPropertiesFromHandle(&properties, handle);
++    const auto release = cuMemRelease(handle);
++    if (release != CUDA_SUCCESS) {
++        fprintf(stderr, "dense_fa_3plus1 rejected=pointer operand=%s branch=vmm field=release status=%d\n",
++            operand.name, static_cast<int>(release));
++        fflush(stderr);
++        std::_Exit(97);
++    }
++    if (status != CUDA_SUCCESS) return pointer_fallback(operand, "vmm", "properties", status);
++    if (properties.type != CU_MEM_ALLOCATION_TYPE_PINNED) return pointer_fallback(operand, "vmm", "allocation_type");
++    if (properties.location.type != CU_MEM_LOCATION_TYPE_DEVICE) return pointer_fallback(operand, "vmm", "location_type");
++    if (properties.location.id != 0) return pointer_fallback(operand, "vmm", "location_device");
++    unsigned long long permissions = 0;
++    status = cuMemGetAccess(&permissions, &properties.location, address);
++    if (status != CUDA_SUCCESS) return pointer_fallback(operand, "vmm", "access_query", status);
++    if ((permissions & CU_MEM_ACCESS_FLAGS_PROT_READWRITE) != CU_MEM_ACCESS_FLAGS_PROT_READWRITE) {
++        return pointer_fallback(operand, "vmm", "read_write_access");
++    }
++    return PointerOwner::vmm;
++}
++
++static bool no_capture(cudaStream_t stream) {
++    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusInvalidated;
++    DENSE_FA_SHADOW_CHECK(cudaStreamIsCapturing(stream, &capture));
++    return capture == cudaStreamCaptureStatusNone;
++}
++
++static bool gtx_arena_alias() {
++    static const bool enabled = flag("GGML_CUDA_DENSE_FA_3PLUS1_GTX_ARENA_ALIAS", "1");
++    return enabled;
++}
++
++// The full original pitches and group-3 offsets are kept in every vendor operand.
++constexpr size_t remote_workspace = 0, remote_packet = workspace_bytes;
++constexpr size_t main_bytes = guard + out_bytes + guard;
++
++struct Arena {
++    size_t expanded, k, v, q, o, mask, scores, probs, ml, remote_bytes, host_bytes;
++
++    constexpr Arena(const Width & width, bool alias = false)
++        : expanded(remote_packet + width.outbound()), k(expanded + size_t(width.keys) * dim * sizeof(half)),
++          v(k + size_t(width.keys) * fp16_kv_pitch), q(v + size_t(width.keys) * fp16_kv_pitch),
++          o(q + size_t(nq) * q_pitch + guard), mask(o + out_bytes + guard),
++          scores(alias ? remote_packet : mask + width.mask()),
++          probs(scores + score_words * sizeof(float)), ml(alias ? mask + width.mask() : probs_end()),
++          remote_bytes(ml + size_t(nq) * queries_per_group * sizeof(float2)),
++          host_bytes(guard + width.outbound() + inbound + guard) {}
++
++    constexpr size_t probs_end() const { return probs + score_words * sizeof(half); }
++
++    constexpr bool aligned() const {
++        return (remote_packet | expanded | k | v | q | o | mask | scores | probs | ml | remote_bytes) % guard == 0;
++    }
++};
++
++constexpr Arena arena_54272(width_r54272), arena_55552(width_r55552), arena_58624(width_r58624);
++static_assert(main_bytes == 25166336);
++static_assert(arena_54272.remote_bytes == 684147200 && arena_54272.host_bytes == 136217088);
++static_assert(arena_55552.remote_bytes == 695656960 && arena_55552.host_bytes == 139207168);
++static_assert(arena_58624.remote_bytes == 723280384 && arena_58624.host_bytes == 146383360);
++static_assert(arena_54272.remote_bytes < 700000000 && arena_55552.remote_bytes < 700000000);
++static_assert(arena_54272.aligned() && arena_55552.aligned() && arena_58624.aligned());
++constexpr Arena alias_54272(width_r54272, true), alias_55552(width_r55552, true), alias_58624(width_r58624, true);
++constexpr bool valid_alias(const Arena & current, const Arena & prior) {
++    return current.aligned() && current.scores == remote_packet && current.probs_end() <= current.k &&
++        current.expanded == prior.expanded && current.k == prior.k && current.v == prior.v &&
++        current.q == prior.q && current.o == prior.o && current.mask == prior.mask &&
++        current.ml == prior.scores && current.host_bytes == prior.host_bytes &&
++        current.remote_bytes + 150994944 == prior.remote_bytes;
++}
++static_assert(valid_alias(alias_54272, arena_54272) && alias_54272.remote_bytes == 533152256);
++static_assert(valid_alias(alias_55552, arena_55552) && alias_55552.remote_bytes == 544662016);
++static_assert(valid_alias(alias_58624, arena_58624) && alias_58624.remote_bytes == 572285440);
++static_assert(width_r52480.outbound() <= outbound && width_r51456.outbound() <= outbound &&
++    width_r50432.outbound() <= outbound && width_r50432.outbound() >= 2 * out_bytes + 4 * guard);
++
++static const Arena & selected_arena() {
++    const bool alias = gtx_arena_alias();
++    if (r58624_mode() != Mode::off) return alias ? alias_58624 : arena_58624;
++    if (r55552_mode() != Mode::off) return alias ? alias_55552 : arena_55552;
++    return alias ? alias_54272 : arena_54272;
++}
++
++static size_t available_bytes() {
++    size_t available = 0, total = 0;
++    DENSE_FA_SHADOW_CHECK(cudaMemGetInfo(&available, &total));
++    return available;
++}
++
++static size_t reserve(size_t floor, size_t planned = 0) {
++    const size_t available = available_bytes();
++    require(available >= floor + planned, "actual CUDA reserve");
++    return available;
++}
++
++struct __attribute__((visibility("hidden"))) Scratch {
++    ggml_backend_cuda_context * owner;
++    const Arena & arena;
++    CUcontext main_context, remote_context;
++    cudaStream_t move = nullptr, side = nullptr;
++    cudaEvent_t ready = nullptr, joined = nullptr;
++    cublasHandle_t handle = nullptr;
++    unsigned char * main = nullptr, * remote = nullptr, * pinned = nullptr;
++    size_t calls = 0, calls_r52480 = 0, calls_r51456 = 0, calls_r50432 = 0, calls_r55552 = 0, calls_r58624 = 0;
++
++    size_t & width_calls(const Width & width) {
++        switch (width.keys) {
++            case nk: return calls;
++            case nk_r52480: return calls_r52480;
++            case nk_r51456: return calls_r51456;
++            case nk_r50432: return calls_r50432;
++            case nk_r55552: return calls_r55552;
++            case nk_r58624: return calls_r58624;
++            default: reject("unsealed attention width");
++        }
++    }
++
++    Scratch(ggml_backend_cuda_context * ctx, CUcontext main_id, CUcontext remote_id)
++        : owner(ctx), arena(selected_arena()), main_context(main_id), remote_context(remote_id) {
++        device_on(0, main_context);
++        reserve(main_floor, main_bytes);
++        DENSE_FA_SHADOW_CHECK(cudaMalloc(&main, main_bytes));
++        DENSE_FA_SHADOW_CHECK(cudaHostAlloc(&pinned, arena.host_bytes, cudaHostAllocPortable));
++        memset(pinned, 0xa5, guard);
++        memset(pinned + arena.host_bytes - guard, 0xa5, guard);
++        DENSE_FA_SHADOW_CHECK(cudaStreamCreateWithFlags(&move, cudaStreamNonBlocking));
++        DENSE_FA_SHADOW_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
++        DENSE_FA_SHADOW_CHECK(cudaEventCreateWithFlags(&joined, cudaEventDisableTiming));
++        reserve(main_floor);
++        device_on(1, remote_context);
++        const size_t remote_before = reserve(remote_floor, arena.remote_bytes);
++        DENSE_FA_SHADOW_CHECK(cudaMalloc(&remote, arena.remote_bytes));
++        DENSE_FA_SHADOW_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
++        DENSE_FA_SHADOW_CHECK(cublasCreate(&handle));
++        DENSE_FA_SHADOW_CHECK(cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH));
++        DENSE_FA_SHADOW_CHECK(cublasSetStream(handle, side));
++        DENSE_FA_SHADOW_CHECK(cublasSetWorkspace(handle, remote + remote_workspace, workspace_bytes));
++        const size_t remote_after = reserve(remote_floor);
++        device_on(0, main_context);
++        fprintf(stderr, "dense_fa_3plus1 arena main=%zu gtx=%zu pinned=%zu\n", main_bytes, arena.remote_bytes, arena.host_bytes);
++        if (gtx_arena_alias()) {
++            fprintf(stderr, "dense_fa_3plus1 gtx_arena_alias packet=%zu expanded=%zu scores=%zu probs=%zu"
++                " probs_end=%zu k=%zu ml=%zu free_before=%zu free_after=%zu\n", remote_packet, arena.expanded,
++                arena.scores, arena.probs, arena.probs_end(), arena.k, arena.ml, remote_before, remote_after);
++        }
++    }
++
++    ~Scratch() {
++        DeviceScope restore;
++        device_on(1, remote_context);
++        DENSE_FA_SHADOW_CHECK(cudaStreamSynchronize(side));
++        DENSE_FA_SHADOW_CHECK(cublasDestroy(handle));
++        DENSE_FA_SHADOW_CHECK(cudaStreamDestroy(side));
++        DENSE_FA_SHADOW_CHECK(cudaFree(remote));
++        device_on(0, main_context);
++        DENSE_FA_SHADOW_CHECK(cudaStreamSynchronize(move));
++        DENSE_FA_SHADOW_CHECK(cudaEventDestroy(joined));
++        DENSE_FA_SHADOW_CHECK(cudaEventDestroy(ready));
++        DENSE_FA_SHADOW_CHECK(cudaStreamDestroy(move));
++        DENSE_FA_SHADOW_CHECK(cudaFree(main));
++        DENSE_FA_SHADOW_CHECK(cudaFreeHost(pinned));
++    }
++
++    template <class T = unsigned char> T * at(size_t offset) const {
++        return reinterpret_cast<T *>(remote + offset);
++    }
++
++    void expand(const void * packed, half * view, int keys) const {
++        ggml_get_to_fp16_cuda(GGML_TYPE_Q4_0)(packed, at<half>(arena.expanded), int64_t(keys) * dim, side);
++        DENSE_FA_SHADOW_CHECK(cudaGetLastError());
++        DENSE_FA_SHADOW_CHECK(cudaMemcpy2DAsync(view + group * dim, fp16_kv_pitch, at(arena.expanded), dim * sizeof(half),
++            dim * sizeof(half), keys, cudaMemcpyDeviceToDevice, side));
++    }
++};
++
++// Access is serialized by the existing graph lifecycle lock. Other sidecar arenas are untouched.
++static Scratch * scratch = nullptr;
++
++void close(ggml_backend_cuda_context * ctx) {
++    if (scratch && scratch->owner == ctx) {
++        delete scratch;
++        scratch = nullptr;
++    }
++}
++
++static bool unchanged_guard(const unsigned char * bytes) {
++    for (size_t i = 0; i < guard; ++i) {
++        if (bytes[i] != 0xa5) return false;
++    }
++    return true;
++}
++
++static void compare_all(Scratch & work, unsigned char * host, const Width & width,
++        size_t & calls, size_t main_free, size_t remote_free) {
++    const auto * baseline = reinterpret_cast<const uint32_t *>(host);
++    const auto * split = reinterpret_cast<const uint32_t *>(host + out_bytes);
++    uint64_t hash = 14695981039346656037ull;
++    size_t unequal = 0, invalid = 0, first = words;
++    for (size_t i = 0; i < words; ++i) {
++        const uint32_t a = baseline[i], b = split[i];
++        hash = (hash ^ a) * 1099511628211ull;
++        const bool different = a != b;
++        const bool nonfinite = (a & 0x7f800000) == 0x7f800000 || (b & 0x7f800000) == 0x7f800000;
++        if ((different || nonfinite) && first == words) first = i;
++        unequal += different;
++        invalid += nonfinite;
++    }
++    const bool redzones = unchanged_guard(work.pinned) && unchanged_guard(work.pinned + work.arena.host_bytes - guard) &&
++        unchanged_guard(host + 2 * out_bytes) && unchanged_guard(host + 2 * out_bytes + guard) &&
++        unchanged_guard(host + 2 * out_bytes + 2 * guard) && unchanged_guard(host + 2 * out_bytes + 3 * guard) &&
++        (!width.strict || unchanged_guard(host + width.outbound() + inbound));
++    fprintf(stderr, "%s parity call=%zu words=%zu unequal=%zu invalid=%zu redzones=%d hash=%016llx"
++        " charge=%zu main_free=%zu gtx_free=%zu\n", width.log_name, ++calls, words, unequal, invalid, int(redzones),
++        static_cast<unsigned long long>(hash), width.charge(), main_free, remote_free);
++    if (first < words && width.keys != nk) {
++        fprintf(stderr, "%s first_difference q=%zu head=%zu d=%zu\n", width.log_name,
++            first / (heads * dim), first / dim % heads, first % dim);
++    } else if (first < words) {
++        fprintf(stderr, "dense_fa_3plus1 first_difference q=%zu head=%zu d=%zu stock=%08x split=%08x\n",
++            first / (heads * dim), first / dim % heads, first % dim, baseline[first], split[first]);
++    }
++    require(!unequal && !invalid && redzones, "raw output comparison");
++}
++
++enum WitnessBits : unsigned { unequal_words = 1, nonfinite_words = 2, output_redzone = 4, remote_ownership = 8 };
++
++// Stock and the joined split live on M6000. On GTX check output redzones
++// and that the three non-owned head groups still hold the exact poison word.
++static __global__ void heldout_witness(const unsigned * stock, const unsigned * output,
++        const unsigned * prefix, const unsigned * suffix, unsigned * result) {
++    unsigned failed = 0;
++    const size_t lane = blockIdx.x * blockDim.x + threadIdx.x;
++    const size_t step = gridDim.x * blockDim.x;
++    for (size_t i = lane; i < words; i += step) {
++        const unsigned split = output[i];
++        if (stock) {
++            const unsigned reference = stock[i];
++            if (reference != split) failed |= unequal_words;
++            if ((reference & 0x7f800000u) == 0x7f800000u || (split & 0x7f800000u) == 0x7f800000u) {
++                failed |= nonfinite_words;
++            }
++        } else if (i % (heads * dim) < group * group_width && split != 0xffffffffu) {
++            failed |= remote_ownership;
++        }
++    }
++    if (lane < guard / sizeof(unsigned) && (prefix[lane] != 0xa5a5a5a5u || suffix[lane] != 0xa5a5a5a5u)) {
++        failed |= output_redzone;
++    }
++    if (failed) atomicOr(result, failed);
++}
++
++static void witness_on_device(const float * stock, const float * output, unsigned * device_result,
++        unsigned char * host_result, cudaStream_t stream) {
++    const auto * raw = reinterpret_cast<const unsigned *>(output);
++    DENSE_FA_SHADOW_CHECK(cudaMemsetAsync(device_result, 0, sizeof(unsigned), stream));
++    heldout_witness<<<256, 256, 0, stream>>>(reinterpret_cast<const unsigned *>(stock), raw,
++        raw - guard / sizeof(unsigned), raw + words, device_result);
++    DENSE_FA_SHADOW_CHECK(cudaGetLastError());
++    DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(host_result, device_result, sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
++}
++
++template <class Groups>
++static bool run(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, cudaStream_t stream, cublasHandle_t handle,
++        const ggml_cuda_pool_alloc<half> & qh, const char * k, const char * v, const half * mask,
++        const ggml_cuda_pool_alloc<float> & scores, const ggml_cuda_pool_alloc<half> & probabilities,
++        const ggml_cuda_pool_alloc<float2> & state, const size_t kb[4], const size_t vb[4], float scale, bool s16, int kc,
++        bool use_mask_zero, const Groups & groups, Mode mode) {
++    if (mode == Mode::off) return false;
++    const bool shadow = mode == Mode::shadow;
++    const Width * selected_width = exact_width(dst->src[1]->ne[1]);
++    require(selected_width != nullptr, "unsealed attention width");
++    const Width & width = *selected_width;
++    const bool target_width = heldout_width(width.keys);
++    const bool alias = gtx_arena_alias();
++    const bool gpu_shadow = shadow && (target_width || alias);
++    // mask_flags from the main pool cannot be consumed on the aliased GTX path.
++    const bool layout_ok = (!alias || !use_mask_zero) &&
++        (target_width ? exact_heldout(dst, kb, vb, scale, s16, kc, use_mask_zero, width) :
++        exact_layout(dst, kb, vb, scale, s16, kc, width)) && (!width.strict || (mask == dst->src[3]->data && k != v));
++    if (!layout_ok) {
++        if (shadow && target_width) {
++            fprintf(stderr, "%s shadow_frozen=layout layer=%d\n", width.log_name, heldout_layer(dst));
++            return false;
++        }
++        return gated_return(width, "layout");
++    }
++    if (!no_capture(stream) || !enter_without_capture()) {
++        return gated_return(width, "capture");
++    }
++    struct Unlock { ~Unlock() { leave_without_capture(); } } unlock;
++    if (!identity(ctx)) {
++        return gated_return(width, "identity");
++    }
++    DeviceScope restore;
++    if (restore.device != 0) {
++        return gated_return(width, "entry_device");
++    }
++    const auto main_id = primary(0);
++    if (restore.context != main_id) {
++        return gated_return(width, "entry_context");
++    }
++    CUcontext stream_ctx = nullptr;
++    const auto stream_status = cuStreamGetCtx(stream, &stream_ctx);
++    if (stream_status != CUDA_SUCCESS) reject("stream_context_query", stream_status);
++    if (stream_ctx != main_id) {
++        return gated_return(width, "stream_context");
++    }
++    cudaStreamCaptureStatus recapture = cudaStreamCaptureStatusInvalidated;
++    const auto recapture_status = cudaStreamIsCapturing(stream, &recapture);
++    if (recapture_status != cudaSuccess) reject("recapture_query", recapture_status);
++    if (recapture != cudaStreamCaptureStatusNone) {
++        return gated_return(width, "recapture");
++    }
++    const auto * raw_k = static_cast<const unsigned char *>(dst->src[1]->data);
++    const auto * raw_v = static_cast<const unsigned char *>(dst->src[2]->data);
++    auto * stock = static_cast<float *>(dst->data);
++    const Operand operands[] = {
++        pool_operand("Qh", qh, words),
++        pool_operand("S", scores, score_words),
++        pool_operand("P", probabilities, score_words),
++        pool_operand("ml", state, size_t(nq) * queries_per_group),
++        {"raw_K", raw_k}, {"raw_V", raw_v}, {"expanded_K", k}, {"expanded_V", v}, {"mask", mask}, {"dst", stock},
++    };
++    const auto * pool = ctx.pools[0][ctx.curr_stream_no].get();
++    bool pool_is_vmm = false;
++#if defined(GGML_USE_VMM)
++    // new_pool_for_device selects the VMM allocator from this same immutable device record.
++    pool_is_vmm = ggml_cuda_info().devices[0].vmm;
++#endif
++    const char * allocation_kind[sizeof(operands) / sizeof(operands[0])];
++    for (size_t i = 0; i < sizeof(operands) / sizeof(operands[0]); ++i) {
++        const auto ownership = main_pointer(operands[i], main_id, pool, pool_is_vmm);
++        if (ownership == PointerOwner::rejected) return width.strict ? gated_return(width, "pointer") : false;
++        allocation_kind[i] = ownership == PointerOwner::vmm ? "vmm" : "legacy";
++    }
++    cudaStream_t handle_stream = nullptr;
++    cublasPointerMode_t pointer_mode;
++    cublasMath_t math_mode;
++    DENSE_FA_SHADOW_CHECK(cublasGetStream(handle, &handle_stream));
++    DENSE_FA_SHADOW_CHECK(cublasGetPointerMode(handle, &pointer_mode));
++    DENSE_FA_SHADOW_CHECK(cublasGetMathMode(handle, &math_mode));
++    if (handle_stream != stream || pointer_mode != CUBLAS_POINTER_MODE_HOST || math_mode != CUBLAS_TF32_TENSOR_OP_MATH) {
++        return gated_return(width, "blas_handle");
++    }
++    CUcontext remote_id = nullptr;
++    const bool preflight = alias || !shadow || width.keys != nk;
++    if (preflight) {
++        const bool allocates = scratch == nullptr;
++        if (scratch && (scratch->owner != &ctx || scratch->main_context != main_id || !no_capture(scratch->move))) {
++            return gated_return(width, "arena_owner_or_capture");
++        }
++        if (available_bytes() < main_floor + (allocates ? main_bytes : 0)) {
++            return gated_return(width, "main_reserve");
++        }
++        if (allocates) {
++            remote_id = primary(1);
++        } else {
++            remote_id = scratch->remote_context;
++            device_on(1, remote_id);
++        }
++        if ((!allocates && !no_capture(scratch->side)) ||
++                available_bytes() < remote_floor + (allocates ? selected_arena().remote_bytes : 0)) {
++            return gated_return(width, "remote_reserve_or_capture");
++        }
++        device_on(0, main_id);
++    }
++    if (!scratch) {
++        scratch = new Scratch(&ctx, main_id, preflight ? remote_id : primary(1));
++    }
++    auto & work = *scratch;
++    auto & calls = work.width_calls(width);
++    if (width.strict || alias) {
++        CUcontext move_ctx = nullptr, side_ctx = nullptr;
++        DENSE_FA_SHADOW_CHECK(cuStreamGetCtx(work.move, &move_ctx));
++        device_on(1, work.remote_context);
++        DENSE_FA_SHADOW_CHECK(cuStreamGetCtx(work.side, &side_ctx));
++        DENSE_FA_SHADOW_CHECK(cublasGetStream(work.handle, &handle_stream));
++        DENSE_FA_SHADOW_CHECK(cublasGetPointerMode(work.handle, &pointer_mode));
++        DENSE_FA_SHADOW_CHECK(cublasGetMathMode(work.handle, &math_mode));
++        const bool remote_handle = handle_stream == work.side && pointer_mode == CUBLAS_POINTER_MODE_HOST &&
++            math_mode == CUBLAS_TF32_TENSOR_OP_MATH;
++        const bool side_uncaptured = no_capture(work.side);
++        device_on(0, work.main_context);
++        if (move_ctx != main_id || side_ctx != work.remote_context || !remote_handle || !side_uncaptured) {
++            return gated_return(width, "sidecar_stream_owner");
++        }
++    }
++    if (calls == 0) {
++        fprintf(stderr, "%s first_call physical=2 logical=1 uuid=%s sm=52,52 multiprocessors=24,13"
++            " peer=0,0 capture=none\n", width.log_name, visibility);
++        fprintf(stderr, "%s first_call_allocations Qh=%s S=%s P=%s ml=%s raw_K=%s raw_V=%s"
++            " expanded_K=%s expanded_V=%s mask=%s dst=%s\n", width.log_name, allocation_kind[0], allocation_kind[1],
++            allocation_kind[2], allocation_kind[3], allocation_kind[4], allocation_kind[5], allocation_kind[6],
++            allocation_kind[7], allocation_kind[8], allocation_kind[9]);
++        if (width.strict || alias) {
++            fprintf(stderr, "%s first_call_streams caller=main move=main side=gtx stock_blas=caller remote_blas=side capture=none\n",
++                width.log_name);
++            fprintf(stderr, "%s first_call_geometry n=%d keys=%d kc=%d tail=%d mask_pitch=%zu"
++                " raw_pitch=%zu expanded_pitch=%zu packed_q_pitch=%zu output_pitch=%zu outbound=%zu inbound=%zu charge=%zu\n",
++                width.log_name, nq, width.keys, chunk, width.keys % chunk, width.keys * sizeof(half),
++                q4_pitch, fp16_kv_pitch, q_pitch, o_pitch, width.outbound(), inbound, width.charge());
++        }
++    }
++    require(work.owner == &ctx && work.main_context == main_id && no_capture(work.move), "shadow arena owner");
++    reserve(main_floor);
++    auto * host = work.pinned + guard;
++    const size_t raw_group = width.raw(), active_mask = width.mask(), active_packet = width.outbound();
++    auto * return_host = host + active_packet;
++    auto * output = reinterpret_cast<float *>(work.main + guard);
++    if (shadow) {
++        if (width.strict || gpu_shadow) memset(return_host + inbound, 0xa5, guard);
++        DENSE_FA_SHADOW_CHECK(cudaMemsetAsync(work.main, 0xa5, guard, stream));
++        DENSE_FA_SHADOW_CHECK(cudaMemsetAsync(work.main + guard + out_bytes, 0xa5, guard, stream));
++        DENSE_FA_SHADOW_CHECK(cudaMemsetAsync(output, 0xff, out_bytes, stream));
++    }
++    DENSE_FA_SHADOW_CHECK(cudaEventRecord(work.ready, stream));
++    DENSE_FA_SHADOW_CHECK(cudaStreamWaitEvent(work.move, work.ready, 0));
++    DENSE_FA_SHADOW_CHECK(cudaMemcpy2DAsync(host, q_row, qh.ptr + group * group_width, q_pitch,
++        q_row, nq, cudaMemcpyDeviceToHost, work.move));
++    DENSE_FA_SHADOW_CHECK(cudaMemcpy2DAsync(host + packed_queries, q4_group, raw_k + group * q4_group,
++        q4_pitch, q4_group, width.keys, cudaMemcpyDeviceToHost, work.move));
++    DENSE_FA_SHADOW_CHECK(cudaMemcpy2DAsync(host + packed_queries + raw_group, q4_group, raw_v + group * q4_group,
++        q4_pitch, q4_group, width.keys, cudaMemcpyDeviceToHost, work.move));
++    DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(host + packed_queries + 2 * raw_group, mask, active_mask,
++        cudaMemcpyDeviceToHost, work.move));
++    groups(k, v, qh.ptr, mask, scores.ptr, probabilities.ptr, state.ptr, output, stream, handle, 0, group);
++    DENSE_FA_SHADOW_CHECK(cudaGetLastError());
++    DENSE_FA_SHADOW_CHECK(cudaStreamSynchronize(work.move));
++    device_on(1, work.remote_context);
++    require(no_capture(work.side), "GTX shadow stream capture");
++    reserve(remote_floor);
++    auto * packet = work.at(remote_packet);
++    auto * remote_qh = work.at<half>(work.arena.q);
++    auto * remote_kh = work.at<half>(work.arena.k);
++    auto * remote_vh = work.at<half>(work.arena.v);
++    auto * remote_m = work.at<half>(work.arena.mask);
++    auto * remote_output = work.at<float>(work.arena.o);
++    DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(packet, host, active_packet, cudaMemcpyHostToDevice, work.side));
++    DENSE_FA_SHADOW_CHECK(cudaMemcpy2DAsync(remote_qh + group * group_width, q_pitch, packet, q_row,
++        q_row, nq, cudaMemcpyDeviceToDevice, work.side));
++    work.expand(packet + packed_queries, remote_kh, width.keys);
++    work.expand(packet + packed_queries + raw_group, remote_vh, width.keys);
++    DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(remote_m, packet + packed_queries + 2 * raw_group, active_mask,
++        cudaMemcpyDeviceToDevice, work.side));
++    if (shadow) {
++        DENSE_FA_SHADOW_CHECK(cudaMemsetAsync(work.at(work.arena.o - guard), 0xa5, guard, work.side));
++        DENSE_FA_SHADOW_CHECK(cudaMemsetAsync(work.at(work.arena.o + out_bytes), 0xa5, guard, work.side));
++        DENSE_FA_SHADOW_CHECK(cudaMemsetAsync(remote_output, 0xff, out_bytes, work.side));
++    }
++    // The final mask copy retires the packet. Both slab readers have already
++    // been queued on side. The checked BLAS handle and group kernels now reuse
++    // that interval on side, with the first QK write using beta zero.
++    groups(reinterpret_cast<const char *>(remote_kh), reinterpret_cast<const char *>(remote_vh), remote_qh, remote_m,
++        work.at<float>(work.arena.scores), work.at<half>(work.arena.probs), work.at<float2>(work.arena.ml), remote_output,
++        work.side, work.handle, group, kv_heads);
++    DENSE_FA_SHADOW_CHECK(cudaGetLastError());
++    DENSE_FA_SHADOW_CHECK(cudaMemcpy2DAsync(return_host, o_row, remote_output + group * group_width, o_pitch,
++        o_row, nq, cudaMemcpyDeviceToHost, work.side));
++    if (gpu_shadow) {
++        // The side result reuses finished score storage and already sent packet bytes.
++        witness_on_device(nullptr, remote_output, work.at<unsigned>(work.arena.scores), host, work.side);
++    } else if (shadow) {
++        DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(host + 2 * out_bytes + 2 * guard, work.at(work.arena.o - guard),
++            guard, cudaMemcpyDeviceToHost, work.side));
++        DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(host + 2 * out_bytes + 3 * guard, work.at(work.arena.o + out_bytes),
++            guard, cudaMemcpyDeviceToHost, work.side));
++    }
++    DENSE_FA_SHADOW_CHECK(cudaStreamSynchronize(work.side));
++    const size_t remote_free = reserve(remote_floor);
++    device_on(0, work.main_context);
++    DENSE_FA_SHADOW_CHECK(cudaMemcpy2DAsync(output + group * group_width, o_pitch, return_host, o_row,
++        o_row, nq, cudaMemcpyHostToDevice, work.move));
++    DENSE_FA_SHADOW_CHECK(cudaEventRecord(work.joined, work.move));
++    DENSE_FA_SHADOW_CHECK(cudaStreamWaitEvent(stream, work.joined, 0));
++    if (!shadow) {
++        // Preflight may return to stock, but every error after submission is fatal.
++        // Wait for both groups before publishing the complete result on the caller's stream.
++        DENSE_FA_SHADOW_CHECK(cudaStreamSynchronize(stream));
++        const size_t main_free = reserve(main_floor);
++        DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(stock, output, out_bytes, cudaMemcpyDeviceToDevice, stream));
++        DENSE_FA_SHADOW_CHECK(cudaStreamSynchronize(stream));
++        fprintf(stderr, "%s joined call=%zu words=%zu charge=%zu publish_bytes=%zu main_free=%zu gtx_free=%zu\n",
++            width.log_name, ++calls, words, width.charge(), out_bytes, main_free, remote_free);
++        return true;
++    }
++    if (gpu_shadow) {
++        // Both score buffers are dead after their groups. The joined stream is
++        // ordered after stock and both split-device outputs.
++        witness_on_device(stock, output, reinterpret_cast<unsigned *>(scores.ptr), host + sizeof(unsigned), stream);
++        DENSE_FA_SHADOW_CHECK(cudaStreamSynchronize(stream));
++        unsigned status[2]{};
++        memcpy(status, host, sizeof(status));
++        const bool pinned_ok = unchanged_guard(work.pinned) && unchanged_guard(work.pinned + work.arena.host_bytes - guard);
++        const bool returned_ok = unchanged_guard(return_host + inbound);
++        const size_t main_free = reserve(main_floor);
++        fprintf(stderr, "%s gpu_parity call=%zu layer=%d words=%zu main_status=%u gtx_status=%u"
++            " pinned_outer=%d pinned_return=%d diagnostic_d2h=%zu charge=%zu main_free=%zu gtx_free=%zu publish_bytes=0\n",
++            width.log_name, ++calls, heldout_layer(dst), words, status[1], status[0], int(pinned_ok), int(returned_ok),
++            sizeof(status), width.charge(), main_free, remote_free);
++        require(!status[0] && !status[1] && pinned_ok && returned_ok, "held-out GPU raw output/ownership/redzone comparison");
++        return true;
++    }
++    DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(host, stock, out_bytes, cudaMemcpyDeviceToHost, stream));
++    DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(host + out_bytes, output, out_bytes, cudaMemcpyDeviceToHost, stream));
++    DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(host + 2 * out_bytes, work.main, guard, cudaMemcpyDeviceToHost, stream));
++    DENSE_FA_SHADOW_CHECK(cudaMemcpyAsync(host + 2 * out_bytes + guard, work.main + guard + out_bytes,
++        guard, cudaMemcpyDeviceToHost, stream));
++    DENSE_FA_SHADOW_CHECK(cudaStreamSynchronize(stream));
++    compare_all(work, host, width, calls, reserve(main_floor), remote_free);
++    return true;
++}
++
++#undef DENSE_FA_SHADOW_CHECK
++
++} // namespace dense_fa_3plus1
+--- a/dense-n1024-970.inc
++++ b/dense-n1024-970.inc
+@@ -27,6 +27,8 @@
+     if (status != CUBLAS_STATUS_SUCCESS) { dense_n3_reject(#call, static_cast<int>(status)); } \
+ } while (false)
+ 
++#include "dense-n1024-paired-scratch.inc"
++
+ struct DensePrefillScratch {
+     CUcontext main_context;
+     CUcontext tail_context;
+@@ -45,10 +47,14 @@
+     cudaEvent_t host_y_ready = nullptr;
+     cudaEvent_t returned = nullptr;
+     bool issued = false;
++    std::unique_ptr<DensePairedScratch> paired;
+ 
+     DensePrefillScratch(CUcontext main_context, CUcontext tail_context, cudaStream_t tail_work)
+         : main_context(main_context), tail_context(tail_context) {
+         const int64_t start = ggml_time_us();
++        const bool pair = dense_paired_enabled();
++        const size_t gtx_floor = pair ? paired_gtx_floor_bytes : floor_bytes;
++        const size_t expanded_bytes = pair ? paired_expanded_bytes : prefill_w_bytes;
+         DenseN3DeviceScope scope;
+         scope.select(main_gpu, main_context);
+         DENSE_N3_CUDA(cudaHostAlloc(&host_x, prefill_x_bytes, cudaHostAllocPortable));
+@@ -57,11 +63,11 @@
+         DENSE_N3_CUDA(cudaEventCreateWithFlags(&host_x_ready, cudaEventDisableTiming));
+         DENSE_N3_CUDA(cudaEventCreateWithFlags(&returned, cudaEventDisableTiming));
+         scope.select(tail_gpu, tail_context);
+-        dense_n3_require(dense_n3_free_memory() >= floor_bytes + prefill_x_bytes + prefill_y_bytes +
+-                prefill_w_bytes + prefill_workspace_bytes, "N1024 GTX allocation runway");
++        dense_n3_require(dense_n3_free_memory(gtx_floor) >= gtx_floor + prefill_x_bytes + prefill_y_bytes +
++                expanded_bytes + prefill_workspace_bytes + (pair ? paired_gtx_bytes : 0), "N1024 GTX allocation runway");
+         DENSE_N3_CUDA(cudaMalloc(&x, prefill_x_bytes));
+         DENSE_N3_CUDA(cudaMalloc(&y, prefill_y_bytes));
+-        DENSE_N3_CUDA(cudaMalloc(&expanded, prefill_w_bytes));
++        DENSE_N3_CUDA(cudaMalloc(&expanded, expanded_bytes));
+         DENSE_N3_CUDA(cudaMalloc(&workspace, prefill_workspace_bytes));
+         DENSE_N3_CUDA(cudaStreamCreateWithFlags(&gtx_copy, cudaStreamNonBlocking));
+         DENSE_N3_CUDA(cudaEventCreateWithFlags(&x_ready, cudaEventDisableTiming));
+@@ -74,10 +80,13 @@
+         dense_n3_require(dense_n3_stream(gtx_copy, tail_context) &&
+                 dense_n3_pointer(x, tail_gpu, tail_context) && dense_n3_pointer(y, tail_gpu, tail_context) &&
+                 dense_n3_pointer(expanded, tail_gpu, tail_context), "N1024 GTX stream or allocation ownership");
+-        const size_t gtx_free = dense_n3_free_memory();
++        if (pair) {
++            paired = std::make_unique<DensePairedScratch>(main_context, tail_context);
++        }
++        const size_t gtx_free = dense_n3_free_memory(gtx_floor);
+         GGML_LOG_INFO("dense_n1024_970 scratch setup_us=%" PRId64 " pinned_bytes=%zu gtx_bytes=%zu gtx_free=%zu\n",
+                 ggml_time_us() - start, prefill_x_bytes + prefill_y_bytes,
+-                prefill_x_bytes + prefill_y_bytes + prefill_w_bytes + prefill_workspace_bytes, gtx_free);
++                prefill_x_bytes + prefill_y_bytes + expanded_bytes + prefill_workspace_bytes, gtx_free);
+     }
+ 
+     ~DensePrefillScratch() {
+@@ -85,6 +94,7 @@
+         DenseN3DeviceScope scope;
+         scope.select(tail_gpu, tail_context);
+         DENSE_N3_CUDA(cudaStreamSynchronize(gtx_copy));
++        paired.reset();
+         DENSE_PREFILL_BLAS(cublasDestroy(handle));
+         DENSE_N3_CUDA(cudaStreamDestroy(gtx_copy));
+         DENSE_N3_CUDA(cudaEventDestroy(x_ready));
+@@ -103,7 +113,7 @@
+     }
+ };
+ 
+-enum class DensePrefillPath { stock, joined, shape, owner, stream, capture, context, count };
++enum class DensePrefillPath { stock, joined, shape, owner, stream, capture, context, count, published };
+ struct DensePrefillCounts {
+     cudaStream_t stream = nullptr;
+     std::array<unsigned, static_cast<size_t>(DensePrefillPath::count)> routes{};
+--- /dev/null
++++ b/dense-n1024-paired-dispatch.inc
+@@ -0,0 +1,373 @@
++// Candidate compute never receives a scheduled destination. Compare each completed
++// incumbent join on its caller, before the graph can schedule a consumer or reuse storage.
++static constexpr unsigned paired_poison = 0xa5a5a5a5u;
++
++static __global__ void dense_paired_compare(const unsigned *test, const unsigned *reference, size_t count,
++        unsigned *failed) {
++    unsigned local = 0;
++    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
++        const unsigned value = test[i];
++        local |= value == paired_poison || value != reference[i];
++    }
++    if (local) {
++        atomicOr(failed, 1u);
++    }
++}
++
++static __global__ void dense_paired_guards(const unsigned *raw, size_t data_words, unsigned *failed) {
++    constexpr size_t guard_words = paired_guard_bytes / sizeof(unsigned);
++    const size_t i = threadIdx.x;
++    if (raw[i] != paired_poison || raw[guard_words + data_words + i] != paired_poison) {
++        atomicOr(failed, 2u);
++    }
++}
++
++static void dense_paired_check_host(const DensePairedLane &lane) {
++    const auto * raw = reinterpret_cast<const unsigned char *>(lane.host_raw);
++    for (size_t i = 0; i < paired_guard_bytes; ++i) {
++        dense_n3_require(raw[i] == 0xa5 && raw[paired_guard_bytes + paired_tail_y_bytes + i] == 0xa5,
++                "paired4096 pinned output guard");
++    }
++}
++
++static void dense_paired_init_output(char *raw, size_t bytes, bool replace, cudaStream_t stream) {
++    if (replace) {
++        DENSE_N3_CUDA(cudaMemsetAsync(raw, 0xa5, paired_guard_bytes, stream));
++        DENSE_N3_CUDA(cudaMemsetAsync(raw + paired_guard_bytes + bytes, 0xa5, paired_guard_bytes, stream));
++    } else {
++        DENSE_N3_CUDA(cudaMemsetAsync(raw, 0xa5, bytes + 2 * paired_guard_bytes, stream));
++    }
++}
++
++static void dense_paired_submit(DenseN3Mirror &state, const ggml_tensor *first, const ggml_tensor *second,
++        const float *input, float *expanded, cublasHandle_t main_blas, cudaStream_t caller) {
++    auto &scratch = *state.prefill;
++    auto &pair = *scratch.paired;
++    const bool replace = dense_paired_mode() == DensePairedMode::replace;
++    const ggml_tensor *nodes[] = {first, second};
++    DenseN3DeviceScope scope;
++    const dim3 block(128, 2);
++    const float alpha = 1.0f;
++    const float beta = 0.0f;
++    const size_t main_free = dense_n3_free_memory();
++    scope.select(tail_gpu, state.tail_context);
++    const size_t tail_free = dense_n3_free_memory(paired_gtx_floor_bytes);
++    scope.select(main_gpu, state.main_context);
++    DENSE_N3_CUDA(cudaEventRecord(scratch.input_ready, caller));
++    if (scratch.issued) {
++        DENSE_N3_CUDA(cudaStreamWaitEvent(state.copy_out, scratch.returned, 0));
++    }
++    DENSE_N3_CUDA(cudaStreamWaitEvent(state.copy_out, scratch.input_ready, 0));
++    DENSE_N3_CUDA(cudaMemcpyAsync(scratch.host_x, input, prefill_x_bytes, cudaMemcpyDeviceToHost, state.copy_out));
++    DENSE_N3_CUDA(cudaEventRecord(scratch.host_x_ready, state.copy_out));
++    for (auto &lane : pair.lanes) {
++        memset(lane.host_raw, 0xa5, paired_guard_bytes);
++        memset(lane.host() + paired_tail_y_bytes, 0xa5, paired_guard_bytes);
++        dense_paired_init_output(lane.main_raw, paired_main_y_bytes, replace, caller);
++    }
++
++    scope.select(tail_gpu, state.tail_context);
++    DENSE_N3_CUDA(cudaStreamWaitEvent(scratch.gtx_copy, scratch.host_x_ready, 0));
++    DENSE_N3_CUDA(cudaMemcpyAsync(scratch.x, scratch.host_x, prefill_x_bytes, cudaMemcpyHostToDevice, scratch.gtx_copy));
++    DENSE_N3_CUDA(cudaEventRecord(scratch.x_ready, scratch.gtx_copy));
++    DENSE_N3_CUDA(cudaMemsetAsync(pair.tail_fail, 0, sizeof(unsigned), state.tail_work));
++    DENSE_N3_CUDA(cudaStreamWaitEvent(state.tail_work, scratch.x_ready, 0));
++
++    for (size_t p = 0; p < pair.lanes.size(); ++p) {
++        auto &lane = pair.lanes[p];
++        const ggml_tensor *weight = nodes[p]->src[0];
++        const auto *packed = reinterpret_cast<const block_q4_0 *>(state.wide_tail(dense_n3_tensor_index(weight)));
++        scope.select(tail_gpu, state.tail_context);
++        dense_paired_init_output(lane.tail_raw, paired_tail_y_bytes, replace, state.tail_work);
++        k_dequant_q4_0_T2<<<dim3(paired_tail / 128, prefill_k / 256), block, 0, state.tail_work>>>(
++                packed, scratch.expanded, prefill_k, paired_tail, paired_tail);
++        DENSE_N3_CUDA(cudaGetLastError());
++        DENSE_PREFILL_BLAS(cublasGemmEx(scratch.handle, CUBLAS_OP_N, CUBLAS_OP_N, paired_tail, prefill_n, prefill_k,
++                &alpha, scratch.expanded, CUDA_R_32F, paired_tail, scratch.x, CUDA_R_32F, prefill_k,
++                &beta, lane.tail(), CUDA_R_32F, paired_tail, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_ALGO5));
++        dense_paired_guards<<<1, paired_guard_bytes / sizeof(unsigned), 0, state.tail_work>>>(
++                reinterpret_cast<const unsigned *>(lane.tail_raw), paired_tail_y_bytes / sizeof(unsigned), pair.tail_fail);
++        DENSE_N3_CUDA(cudaGetLastError());
++        DENSE_N3_CUDA(cudaEventRecord(lane.computed, state.tail_work));
++        DENSE_N3_CUDA(cudaStreamWaitEvent(scratch.gtx_copy, lane.computed, 0));
++        DENSE_N3_CUDA(cudaMemcpyAsync(lane.host(), lane.tail(), paired_tail_y_bytes,
++                cudaMemcpyDeviceToHost, scratch.gtx_copy));
++        if (replace && p + 1 == pair.lanes.size()) {
++            DENSE_N3_CUDA(cudaMemcpyAsync(pair.host_status + 1, pair.tail_fail, sizeof(unsigned),
++                    cudaMemcpyDeviceToHost, scratch.gtx_copy));
++        }
++        DENSE_N3_CUDA(cudaEventRecord(lane.host_ready, scratch.gtx_copy));
++
++        scope.select(main_gpu, state.main_context);
++        k_dequant_q4_0_T2<<<dim3(paired_prefix / 128, prefill_k / 256), block, 0, caller>>>(
++                static_cast<const block_q4_0 *>(weight->data), expanded, prefill_k, paired_prefix, paired_prefix);
++        DENSE_N3_CUDA(cudaGetLastError());
++        DENSE_PREFILL_BLAS(cublasGemmEx(main_blas, CUBLAS_OP_N, CUBLAS_OP_N, paired_prefix, prefill_n, prefill_k,
++                &alpha, expanded, CUDA_R_32F, paired_prefix, input, CUDA_R_32F, prefill_k,
++                &beta, lane.main(), CUDA_R_32F, prefill_m, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_ALGO5));
++        DENSE_N3_CUDA(cudaStreamWaitEvent(state.copy_in, lane.host_ready, 0));
++        DENSE_N3_CUDA(cudaMemcpy2DAsync(lane.main() + paired_prefix, output_pitch, lane.host(), paired_width,
++                paired_width, prefill_n, cudaMemcpyHostToDevice, state.copy_in));
++        DENSE_N3_CUDA(cudaEventRecord(lane.returned, state.copy_in));
++    }
++
++    DENSE_N3_CUDA(cudaStreamWaitEvent(caller, pair.lanes.back().returned, 0));
++    if (replace) {
++        DENSE_N3_CUDA(cudaMemsetAsync(pair.main_fail, 0, sizeof(unsigned), caller));
++        for (const auto &lane : pair.lanes) {
++            dense_paired_guards<<<1, paired_guard_bytes / sizeof(unsigned), 0, caller>>>(
++                    reinterpret_cast<const unsigned *>(lane.main_raw),
++                    paired_main_y_bytes / sizeof(unsigned), pair.main_fail);
++            DENSE_N3_CUDA(cudaGetLastError());
++        }
++        DENSE_N3_CUDA(cudaMemcpyAsync(pair.host_status, pair.main_fail, sizeof(unsigned),
++                cudaMemcpyDeviceToHost, caller));
++    }
++    // Both private outputs, and replacement guard witnesses on both devices, must be
++    // complete before the current node may publish either result.
++    DENSE_N3_CUDA(cudaStreamSynchronize(caller));
++    for (const auto &lane : pair.lanes) {
++        dense_paired_check_host(lane);
++    }
++    if (replace) {
++        dense_n3_require(pair.host_status[0] == 0 && pair.host_status[1] == 0, "paired4096 private output redzone");
++    }
++    scope.select(tail_gpu, state.tail_context);
++    if (!replace) {
++        unsigned failed = 0;
++        DENSE_N3_CUDA(cudaMemcpy(&failed, pair.tail_fail, sizeof(failed), cudaMemcpyDeviceToHost));
++        dense_n3_require(failed == 0, "paired4096 GTX redzone");
++    }
++    dense_n3_free_memory(paired_gtx_floor_bytes);
++    scope.select(main_gpu, state.main_context);
++    dense_n3_free_memory();
++    GGML_LOG_INFO("dense_n1024_paired4096 admitted main_free=%zu gtx_free=%zu\n", main_free, tail_free);
++}
++
++static void dense_paired_check_join(DensePairedScratch &pair, size_t p, const ggml_tensor *reference,
++        cudaStream_t caller) {
++    const auto &lane = pair.lanes[p];
++    DENSE_N3_CUDA(cudaMemsetAsync(pair.main_fail, 0, sizeof(unsigned), caller));
++    dense_paired_compare<<<768, 256, 0, caller>>>(reinterpret_cast<const unsigned *>(lane.main()),
++            static_cast<const unsigned *>(reference->data), paired_main_y_bytes / sizeof(unsigned), pair.main_fail);
++    DENSE_N3_CUDA(cudaGetLastError());
++    dense_paired_guards<<<1, paired_guard_bytes / sizeof(unsigned), 0, caller>>>(
++            reinterpret_cast<const unsigned *>(lane.main_raw), paired_main_y_bytes / sizeof(unsigned), pair.main_fail);
++    DENSE_N3_CUDA(cudaGetLastError());
++    unsigned failed = 0;
++    DENSE_N3_CUDA(cudaMemcpyAsync(&failed, pair.main_fail, sizeof(failed), cudaMemcpyDeviceToHost, caller));
++    DENSE_N3_CUDA(cudaStreamSynchronize(caller));
++    dense_n3_require(failed == 0, "paired4096 private output differs from authoritative join or redzone");
++}
++
++static int dense_paired_node_index(const ggml_tensor *node) {
++    if (!node || node->op != GGML_OP_MUL_MAT || node->ne[1] != prefill_n) {
++        return -1;
++    }
++    return dense_n3_tensor_index(node->src[0]);
++}
++
++struct DensePairedGraph {
++    ggml_backend_cuda_context *ctx;
++    const ggml_cgraph *graph;
++    uint64_t epoch;
++    int position = -1;
++    int first_position = -1;
++    const ggml_tensor *second = nullptr;
++    const ggml_tensor *consumer = nullptr;
++    const ggml_tensor *declined_second = nullptr;
++    ggml_backend_buffer_t second_buffer = nullptr;
++    const DenseN3Mirror *mirror = nullptr;
++    const ggml_tensor *input = nullptr;
++    const void *input_address = nullptr;
++    const void *second_address = nullptr;
++    cudaStream_t caller = nullptr;
++    unsigned joins = 0;
++    unsigned pairs = 0;
++    unsigned declined = 0;
++    bool private_ready = false;
++    bool first_published = false;
++    bool dispatched = false;
++};
++
++// The incumbent mutex serializes mirror access within a call. Keep the two
++// candidate landing buffers private to one graph ticket across both joins.
++static std::mutex dense_paired_graph_mutex;
++static std::atomic<uint64_t> dense_paired_epoch{0};
++static thread_local DensePairedGraph *dense_paired_graph = nullptr;
++
++static bool dense_paired_local(const ggml_tensor *tensor, const DenseN3Mirror &state, size_t bytes) {
++    if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_cuda(tensor->buffer) ||
++            tensor->buffer->buft != ggml_backend_cuda_buffer_type(main_gpu) || ggml_nbytes(tensor) != bytes) {
++        return false;
++    }
++    const auto *owner = static_cast<const ggml_backend_cuda_buffer_context *>(tensor->buffer->context);
++    const auto addr = reinterpret_cast<uintptr_t>(tensor->data);
++    const auto base = reinterpret_cast<uintptr_t>(owner->dev_ptr);
++    const size_t cap = tensor->buffer->size;
++    return owner->device == main_gpu && addr >= base && addr - base <= cap && bytes <= cap - (addr - base) &&
++            dense_n3_pointer(tensor->data, main_gpu, state.main_context);
++}
++
++static bool dense_paired_disjoint(const ggml_tensor *a, const ggml_tensor *b) {
++    const auto x = reinterpret_cast<uintptr_t>(a->data);
++    const auto y = reinterpret_cast<uintptr_t>(b->data);
++    return x < y ? ggml_nbytes(a) <= y - x : ggml_nbytes(b) <= x - y;
++}
++
++constexpr size_t paired_declined = 2;
++
++static size_t dense_paired_decline(DensePairedGraph &ticket, const ggml_tensor *second, const char *reason) {
++    if (dense_paired_mode() != DensePairedMode::replace || ticket.first_published) {
++        dense_n3_reject(reason);
++    }
++    ticket.declined_second = second;
++    ++ticket.declined;
++    GGML_LOG_WARN("dense_n1024_paired4096 declined epoch=%" PRIu64 " position=%d reason=%s\n",
++            ticket.epoch, ticket.position, reason);
++    return paired_declined;
++}
++
++static size_t dense_paired_before_join(DenseN3Mirror &state, const ggml_tensor *result, int index,
++        ggml_backend_cuda_context &ctx, float *expanded, cublasHandle_t blas, cudaStream_t caller) {
++    auto *ticket = dense_paired_graph;
++    dense_n3_require(ticket && ticket->ctx == &ctx && ticket->position >= 0 &&
++            ticket->graph->nodes[ticket->position] == result && !ticket->dispatched && state.prefill->paired,
++            "paired4096 dispatch outside scheduled graph ticket");
++    const int i = ticket->position;
++    const auto *x = result->src[1];
++    if (ticket->declined_second == result) {
++        ticket->declined_second = nullptr;
++        return dense_paired_decline(*ticket, nullptr, "adjacent first projection declined");
++    }
++    if (ticket->second) {
++        dense_n3_require(ticket->private_ready && i == ticket->first_position + 1 && result == ticket->second && state.owner == result->src[0]->buffer &&
++                ticket->mirror == &state && caller == ticket->caller && x == ticket->input &&
++                x->data == ticket->input_address && result->data == ticket->second_address &&
++                result->buffer == ticket->second_buffer &&
++                ticket->graph->nodes[i + 1] == ticket->consumer &&
++                dense_paired_local(result, state, paired_main_y_bytes) &&
++                (dense_paired_mode() != DensePairedMode::replace || ticket->first_published),
++                "paired4096 second actual join ticket");
++        return 1;
++    }
++
++    if (i + 2 >= ticket->graph->n_nodes) {
++        return dense_paired_decline(*ticket, nullptr, "scheduled nodes leave graph");
++    }
++    const auto *next = ticket->graph->nodes[i + 1];
++    const auto *consumer = ticket->graph->nodes[i + 2];
++    const int peer = dense_paired_node_index(next);
++    const bool adjacent = peer == (index ^ 1) && (next->flags & GGML_TENSOR_FLAG_COMPUTE) &&
++            consumer->op == GGML_OP_GLU && (consumer->flags & GGML_TENSOR_FLAG_COMPUTE) &&
++            ggml_get_glu_op(consumer) == GGML_GLU_OP_SWIGLU && !ggml_get_op_params_i32(consumer, 1) &&
++            consumer->src[0] == (index % 2 == 0 ? result : next) &&
++            consumer->src[1] == (index % 2 == 0 ? next : result);
++    if (!adjacent) {
++        fprintf(stderr, "dense_n1024_paired4096 graph_rejected epoch=%" PRIu64 " first=%d weight=%d"
++                " next_weight=%d next_op=%d consumer_op=%d\n",
++                ticket->epoch, i, index, peer, next->op, consumer->op);
++        return dense_paired_decline(*ticket, peer == (index ^ 1) ? next : nullptr,
++                "scheduled canonical gate/up and SwiGLU adjacency");
++    }
++    const bool peer_binding = next->src[1] == x && !result->src[2] && !next->src[2] &&
++            !next->view_src && !next->view_offs && dense_prefill_f32_shape(next, prefill_n, prefill_m) &&
++            dense_n3_weight_shape(next->src[0]) && next->src[0]->buffer == state.owner &&
++            state.bindings[peer].tensor == next->src[0] && state.bindings[peer].address == next->src[0]->data &&
++            !(reinterpret_cast<uintptr_t>(next->src[0]->data) & 15);
++    if (!peer_binding) {
++        return dense_paired_decline(*ticket, next, "canonical peer ownership or input changed");
++    }
++    const bool allocations = dense_paired_local(x, state, prefill_x_bytes) &&
++            dense_paired_local(result, state, paired_main_y_bytes) && dense_paired_local(next, state, paired_main_y_bytes) &&
++            dense_paired_disjoint(x, result) && dense_paired_disjoint(x, next) && dense_paired_disjoint(result, next) &&
++            state.packed_stride == paired_row_bytes &&
++            dense_n3_stream(state.copy_out, state.main_context) && dense_n3_stream(state.copy_in, state.main_context);
++    if (!allocations) {
++        return dense_paired_decline(*ticket, next, "scheduled ranges or primary owners differ");
++    }
++    auto &scratch = *state.prefill;
++    {
++        DenseN3DeviceScope scope;
++        scope.select(tail_gpu, state.tail_context);
++        cudaStream_t tail_blas_stream = nullptr;
++        cublasMath_t math_mode{};
++        cublasPointerMode_t pointer_mode{};
++        DENSE_PREFILL_BLAS(cublasGetStream(scratch.handle, &tail_blas_stream));
++        DENSE_PREFILL_BLAS(cublasGetMathMode(scratch.handle, &math_mode));
++        DENSE_PREFILL_BLAS(cublasGetPointerMode(scratch.handle, &pointer_mode));
++        const bool secondary = tail_blas_stream == state.tail_work && math_mode == CUBLAS_TF32_TENSOR_OP_MATH &&
++                pointer_mode == CUBLAS_POINTER_MODE_HOST && dense_n3_stream(state.tail_work, state.tail_context) &&
++                dense_n3_stream(scratch.gtx_copy, state.tail_context) &&
++                dense_n3_pointer(state.wide_tail(index), tail_gpu, state.tail_context) &&
++                dense_n3_pointer(state.wide_tail(peer), tail_gpu, state.tail_context);
++        if (!secondary) {
++            return dense_paired_decline(*ticket, next, "GTX mirror or caller owners differ");
++        }
++    }
++    ticket->first_position = i;
++    ticket->second = next;
++    ticket->consumer = consumer;
++    ticket->second_buffer = next->buffer;
++    ticket->mirror = &state;
++    ticket->input = x;
++    ticket->input_address = x->data;
++    ticket->second_address = next->data;
++    ticket->caller = caller;
++    dense_paired_submit(state, result, next, static_cast<const float *>(x->data), expanded, blas, caller);
++    ticket->private_ready = true;
++    return 0;
++}
++
++static void dense_paired_after_join(DenseN3Mirror &state, size_t p, const ggml_tensor *result, cudaStream_t caller) {
++    auto &ticket = *dense_paired_graph;
++    dense_paired_check_join(*state.prefill->paired, p, result, caller);
++    ticket.dispatched = true;
++    ++ticket.joins;
++    if (p == 1) {
++        ++ticket.pairs;
++        const int index = dense_paired_node_index(result);
++        GGML_LOG_INFO("dense_n1024_paired4096 exact epoch=%" PRIu64 " first=%d second=%d layer=%d order=%s"
++                " stream=0 words=%zu charge=%zu main_gpu=0 gtx_gpu=1 publish_bytes=0 guards=1\n",
++                ticket.epoch, ticket.first_position, ticket.position, index / 2, index % 2 ? "gate-up" : "up-gate",
++                2 * paired_main_y_bytes / sizeof(unsigned), paired_transfer_bytes);
++        ticket.private_ready = false;
++        ticket.second = nullptr;
++    }
++}
++
++// Host-only publication transition. Actual dispatch separately leases the caller,
++// the current tensor allocation and its matching private lane.
++static bool dense_paired_publication_ready(const DensePairedGraph &ticket, size_t lane) {
++    return lane < 2 && ticket.epoch != 0 && ticket.second && ticket.private_ready &&
++            ticket.first_published == (lane == 1) &&
++            ticket.position == ticket.first_position + static_cast<int>(lane);
++}
++
++static void dense_paired_publish(DenseN3Mirror &state, size_t p, const ggml_tensor *result, cudaStream_t caller) {
++    auto &ticket = *dense_paired_graph;
++    dense_n3_require(dense_paired_publication_ready(ticket, p) &&
++            ticket.graph->nodes[ticket.position] == result && ticket.caller == caller &&
++            dense_paired_local(result, state, paired_main_y_bytes),
++            "paired4096 invalid publication ticket");
++    const auto &lane = state.prefill->paired->lanes[p];
++    // This is the evaluation point for this destination. The other lane continues
++    // to reside exclusively in private storage until its own dispatch.
++    DENSE_N3_CUDA(cudaMemcpyAsync(result->data, lane.main(), paired_main_y_bytes, cudaMemcpyDeviceToDevice, caller));
++    ticket.dispatched = true;
++    ++ticket.joins;
++    ticket.first_published = p == 0;
++    if (p == 1) {
++        // The ticket mutex may be released after this route returns. Drain both
++        // publications before allowing any graph to reuse the private lanes.
++        DENSE_N3_CUDA(cudaStreamSynchronize(caller));
++        ++ticket.pairs;
++        const int index = dense_paired_node_index(result);
++        GGML_LOG_INFO("dense_n1024_paired4096 replaced epoch=%" PRIu64 " first=%d second=%d layer=%d order=%s"
++                " stream=0 charge=%zu publish_first=%zu publish_second=%zu diagnostics=%zu guards=1\n",
++                ticket.epoch, ticket.first_position, ticket.position, index / 2, index % 2 ? "gate-up" : "up-gate",
++                paired_transfer_bytes, paired_main_y_bytes, paired_main_y_bytes, 2 * sizeof(unsigned));
++        ticket.private_ready = false;
++        ticket.second = nullptr;
++    }
++}
+--- /dev/null
++++ b/dense-n1024-paired-scratch.inc
+@@ -0,0 +1,113 @@
++constexpr int paired_tail = 4096;
++constexpr int paired_prefix = prefill_m - paired_tail;
++constexpr size_t paired_width = paired_tail * sizeof(float);
++constexpr size_t paired_tail_y_bytes = paired_width * prefill_n;
++constexpr size_t paired_main_y_bytes = output_pitch * prefill_n;
++constexpr size_t paired_expanded_bytes = paired_tail * prefill_k * sizeof(float);
++constexpr size_t paired_guard_bytes = 256;
++constexpr size_t paired_main_bytes = 2 * (paired_main_y_bytes + 2 * paired_guard_bytes) + sizeof(unsigned);
++constexpr size_t paired_gtx_bytes = 2 * (paired_tail_y_bytes + 2 * paired_guard_bytes) + sizeof(unsigned);
++constexpr size_t paired_pinned_bytes = 2 * (paired_tail_y_bytes + 2 * paired_guard_bytes);
++constexpr size_t paired_transfer_bytes = 2 * prefill_x_bytes + 4 * paired_tail_y_bytes;
++static_assert(paired_transfer_bytes == 109051904 && paired_prefix / 128 == 104 && paired_tail / 128 == 32);
++
++enum class DensePairedMode { disabled, shadow, replace };
++
++DensePairedMode dense_paired_mode() {
++    static const DensePairedMode mode = [] {
++        const char * shadow_flag = getenv("GGML_CUDA_DENSE_N1024_PAIRED4096_SHADOW");
++        const char * replace_flag = getenv("GGML_CUDA_DENSE_N1024_PAIRED4096_REPLACE");
++        const bool shadow = shadow_flag && strcmp(shadow_flag, "1") == 0;
++        const bool replace = replace_flag && strcmp(replace_flag, "1") == 0;
++        if (!shadow && !replace) {
++            return DensePairedMode::disabled;
++        }
++        dense_n3_require(!shadow || !replace, "paired4096 shadow and replace are mutually exclusive");
++        dense_n3_require(dense_n3_arm() == 1 && dense_prefill_arm() == 1,
++                "paired4096 requires incumbent N3 and N1024 joins");
++        return replace ? DensePairedMode::replace : DensePairedMode::shadow;
++    }();
++    return mode;
++}
++
++bool dense_paired_enabled() {
++    return dense_paired_mode() != DensePairedMode::disabled;
++}
++
++struct DensePairedLane {
++    char * main_raw = nullptr;
++    char * tail_raw = nullptr;
++    char * host_raw = nullptr;
++    cudaEvent_t computed = nullptr;
++    cudaEvent_t host_ready = nullptr;
++    cudaEvent_t returned = nullptr;
++
++    float * main() const { return reinterpret_cast<float *>(main_raw + paired_guard_bytes); }
++    float * tail() const { return reinterpret_cast<float *>(tail_raw + paired_guard_bytes); }
++    char * host() const { return host_raw + paired_guard_bytes; }
++};
++
++struct DensePairedScratch {
++    CUcontext main_context;
++    CUcontext tail_context;
++    std::array<DensePairedLane, 2> lanes{};
++    unsigned * main_fail = nullptr;
++    unsigned * tail_fail = nullptr;
++    unsigned * host_status = nullptr;
++
++    DensePairedScratch(CUcontext main_context, CUcontext tail_context)
++        : main_context(main_context), tail_context(tail_context) {
++        DenseN3DeviceScope scope;
++        scope.select(main_gpu, main_context);
++        dense_n3_require(dense_n3_free_memory() >= floor_bytes + paired_main_bytes, "paired4096 main allocation runway");
++        DENSE_N3_CUDA(cudaMalloc(&main_fail, sizeof(unsigned)));
++        for (auto & lane : lanes) {
++            DENSE_N3_CUDA(cudaMalloc(&lane.main_raw, paired_main_y_bytes + 2 * paired_guard_bytes));
++            DENSE_N3_CUDA(cudaHostAlloc(&lane.host_raw, paired_tail_y_bytes + 2 * paired_guard_bytes, cudaHostAllocPortable));
++            DENSE_N3_CUDA(cudaEventCreateWithFlags(&lane.returned, cudaEventDisableTiming));
++            dense_n3_require(dense_n3_pointer(lane.main(), main_gpu, main_context), "paired4096 private main output owner");
++        }
++        if (dense_paired_mode() == DensePairedMode::replace) {
++            DENSE_N3_CUDA(cudaHostAlloc(&host_status, 2 * sizeof(unsigned), cudaHostAllocPortable));
++        }
++        const size_t main_free = dense_n3_free_memory();
++        scope.select(tail_gpu, tail_context);
++        dense_n3_require(dense_n3_free_memory(paired_gtx_floor_bytes) >= paired_gtx_floor_bytes + paired_gtx_bytes, "paired4096 GTX allocation runway");
++        DENSE_N3_CUDA(cudaMalloc(&tail_fail, sizeof(unsigned)));
++        for (auto & lane : lanes) {
++            DENSE_N3_CUDA(cudaMalloc(&lane.tail_raw, paired_tail_y_bytes + 2 * paired_guard_bytes));
++            DENSE_N3_CUDA(cudaEventCreateWithFlags(&lane.computed, cudaEventDisableTiming));
++            DENSE_N3_CUDA(cudaEventCreateWithFlags(&lane.host_ready, cudaEventDisableTiming));
++            dense_n3_require(dense_n3_pointer(lane.tail(), tail_gpu, tail_context), "paired4096 private GTX output owner");
++        }
++        dense_n3_require(dense_n3_pointer(tail_fail, tail_gpu, tail_context), "paired4096 GTX comparator owner");
++        const size_t tail_free = dense_n3_free_memory(paired_gtx_floor_bytes);
++        scope.select(main_gpu, main_context);
++        dense_n3_require(dense_n3_pointer(main_fail, main_gpu, main_context), "paired4096 main comparator owner");
++        GGML_LOG_INFO("dense_n1024_paired4096 private_main=%zu private_gtx=%zu private_pinned=%zu main_free=%zu gtx_free=%zu\n",
++                paired_main_bytes, paired_gtx_bytes, paired_pinned_bytes + (host_status ? 2 * sizeof(unsigned) : 0),
++                main_free, tail_free);
++    }
++
++    ~DensePairedScratch() {
++        // Outer mirror teardown drains copy and work streams before destroying the scratch.
++        DenseN3DeviceScope scope;
++        scope.select(tail_gpu, tail_context);
++        DENSE_N3_CUDA(cudaFree(tail_fail));
++        for (auto & lane : lanes) {
++            DENSE_N3_CUDA(cudaEventDestroy(lane.computed));
++            DENSE_N3_CUDA(cudaEventDestroy(lane.host_ready));
++            DENSE_N3_CUDA(cudaFree(lane.tail_raw));
++        }
++        scope.select(main_gpu, main_context);
++        DENSE_N3_CUDA(cudaFree(main_fail));
++        if (host_status) {
++            DENSE_N3_CUDA(cudaFreeHost(host_status));
++        }
++        for (auto & lane : lanes) {
++            DENSE_N3_CUDA(cudaEventDestroy(lane.returned));
++            DENSE_N3_CUDA(cudaFreeHost(lane.host_raw));
++            DENSE_N3_CUDA(cudaFree(lane.main_raw));
++        }
++    }
++};
+--- /dev/null
++++ b/dense-n1024-paired-tails.inc
+@@ -0,0 +1,130 @@
++    "7de833a46c683cc07b8d7ca3a0c7c33d76f707d99e2f78413cba941bea1006f6", // blk.0.ffn_gate.weight
++    "c78079c8f7710bfcf2f1a06ee2b9384c1ffab142c42588e6646233d87701ed60", // blk.0.ffn_up.weight
++    "81271e51ed27ff4ca41aa3ed21b9a8b564804e6e45a4ba5d8b4beaa525f06bb9", // blk.1.ffn_gate.weight
++    "be84c18d0fee492a988d43d2b288a9283ec72bdb967293a072f9728ccacab486", // blk.1.ffn_up.weight
++    "5848e4b20953dfa2b6f54806ddeeb76884b95678f42d1e649997214f0831c83a", // blk.2.ffn_gate.weight
++    "ac5481430b29c309bf52df0c18cc2d4206be42c4d6f32388106f21b592bc5189", // blk.2.ffn_up.weight
++    "1a5354824bd3ed0ed8c2d419000bd662c7d3280208498341ba222308ebb35f15", // blk.3.ffn_gate.weight
++    "fe9123d6a51be2150f99277658d5ee839569fadda0c1c89b386df7318e95e107", // blk.3.ffn_up.weight
++    "9eda72c13c74b6ee20ea4f379b7055a9b59d4d2e2e866d132cbe0847137381b6", // blk.4.ffn_gate.weight
++    "55ab2a37952e47af4aa5b31de9c8acd83a17356c9cb14e3b2333da7104f82fac", // blk.4.ffn_up.weight
++    "06e5e09b3f06cff8f29d1838b18352fbac0e402c7211668c410e95a6bacbca3a", // blk.5.ffn_gate.weight
++    "560df8d46b2d3df2fdf3e474d83037c488e67bdbb284a0c74991863ba669f2c0", // blk.5.ffn_up.weight
++    "99d3a6cfcd271e565a82c38f1f0bdfe78c6d227564241de77126818eb4a57ec3", // blk.6.ffn_gate.weight
++    "9540ac255135da2c15e60869fb6d8683d64423f57208d237ae958ddd028a63fd", // blk.6.ffn_up.weight
++    "7ee8267640b791852d21f9706d85222039984c89d595cdb703a7cc4962c92228", // blk.7.ffn_gate.weight
++    "2dc8ca5f548532e8e6a7671fd28123694eea4aec66c541399d4f400b347e8708", // blk.7.ffn_up.weight
++    "bed666b143bd54ba64689892e27d0071983d9524cc9ccec6c19e417f9baaf593", // blk.8.ffn_gate.weight
++    "0323621a418c62d5b21d01ed3de8a66ae9948b8e4ef915e655cf4b9c8ab80a67", // blk.8.ffn_up.weight
++    "6abe66bed91833021ca7e9dbab290f59259089967047aeb808ce4fcde4fcdeef", // blk.9.ffn_gate.weight
++    "760b66829fae5831292a9ad93fb362af7eb60bea864597ad884e97fdf9a76db9", // blk.9.ffn_up.weight
++    "3812c77402aec226c63d9c6063f5be9935acee64f8d6bb0cd32726069fdee558", // blk.10.ffn_gate.weight
++    "b97e832808748950ebaec4b03681726c4d55ed57fb5eeb2a8c0953de487db693", // blk.10.ffn_up.weight
++    "4641fe1e5e949238cf63fe972f8f7e4adac0387eeca8d3195729a298ee2c9af1", // blk.11.ffn_gate.weight
++    "8358f796eb181ca4b02610bdb8ea90a0b86ef75a680d42a77f5a4e79cd044fe5", // blk.11.ffn_up.weight
++    "61eebcc12f3261f08b8608e1edabbb0b87587d4b8812b3f90e9b96f3c3fa1039", // blk.12.ffn_gate.weight
++    "6eb47039f0c26a809ac0dcaea8c552269ac7fb98555e2a291880aade3024b228", // blk.12.ffn_up.weight
++    "b7ced78ce46a21a520e29c6c53d96c1eeabe311db706079670717e89be0b3f54", // blk.13.ffn_gate.weight
++    "7ed81b895abc32e24249517b4f2541ce8d7f052a5fd0980879950804af96edec", // blk.13.ffn_up.weight
++    "20e34f4ce202e973e5760a25bbe25b9d130512c4cd112d5d9eae5812427bfa7b", // blk.14.ffn_gate.weight
++    "80da06d9d38e1ba66636843885a5e888b6cd03bd11327236bdf12c3d122aa48f", // blk.14.ffn_up.weight
++    "d3449ed1e547394fd1e368d9d911fef2e080b9474cbc10b99f0fc9e1edd428b3", // blk.15.ffn_gate.weight
++    "749167bc76e6835b3620e5c3614213fc504770a435ea195f6a1abd072f5bad8d", // blk.15.ffn_up.weight
++    "b7ee9f9487945a73c4db5e01983e643f50206db0c9243b176b04f5dcb2701a47", // blk.16.ffn_gate.weight
++    "9192b2b29f5942abdc8ac7afb5ffcc5e98a19e696d8e080af33256bfc084a89c", // blk.16.ffn_up.weight
++    "134321e120d8e47969ff81db19f48de2b7d9d4ce4ba7a2b4651a2232d9dec4b0", // blk.17.ffn_gate.weight
++    "dc7b30fba384da5a8175a2f4c3903e7fd2d3ce8222a437b60fd655e581fcc724", // blk.17.ffn_up.weight
++    "25f0c735471fa0b1ab882f29c09ad053ce9661fef14070aaaa2e38f1a9bfcfd9", // blk.18.ffn_gate.weight
++    "c9a8d75052dc71dd938237cc22bb3c31b1e6d1a9174c6eafcb849d4b4d88c199", // blk.18.ffn_up.weight
++    "a8e244acdb358900cfb9d72032967152e61ac6a17ee18f0f94b722a5ceada647", // blk.19.ffn_gate.weight
++    "547dd1856bd9e469743bc03eb5b5f83b2951ddff57dfc8696d730eaef74cb76f", // blk.19.ffn_up.weight
++    "e267161ca46d76e4deb6539366873b9c50e3045e87b9618cb7336f576fe08eae", // blk.20.ffn_gate.weight
++    "f1366492f1d4bc4d8f23612f54fe30f9361e6889cc11882eb10d8bb236ab27c7", // blk.20.ffn_up.weight
++    "861948960779bca78bb473a68f411f35620674b2814c51ccd772792849da241b", // blk.21.ffn_gate.weight
++    "77669673a529c6903ed25eeff19b8c481d5e7b4b402db0c788281e7e5e57de1d", // blk.21.ffn_up.weight
++    "43dc9832a4ac1cf6c94f4e4bcb765250a171a7e21071ecd2aecfb45528f23275", // blk.22.ffn_gate.weight
++    "085733156c7276b31bf56d6df6c623a7002fcd06740bff285934864cd8b31f66", // blk.22.ffn_up.weight
++    "10d1685ae94196fbbf2bce29f6aaaee10b4581c1e5403e07b413a59d89850da3", // blk.23.ffn_gate.weight
++    "2f3c16a2ccf9fa93f90fb78adaf841061100e156fe9490cabd35005aa929e7cf", // blk.23.ffn_up.weight
++    "d68b7d663592e1dde0c08780e29e431cc2be763ee79740bce6c1cb491c197808", // blk.24.ffn_gate.weight
++    "106f6ebd9ffed6104ab621c2cdd9da7fdcbaf8c41663a96349cb8a507801331e", // blk.24.ffn_up.weight
++    "97fe40e0ca272c37b633fecd25714b8e6377915de6e4a17c47a70572d01c37c2", // blk.25.ffn_gate.weight
++    "72bdf986ec7483223eef72c3996b51421a89023254ada3c94d732c436e944505", // blk.25.ffn_up.weight
++    "0fac05010678ee8b622ebfa30d0df2ba213d93b23bddfcf2c317d9ddd2b2159c", // blk.26.ffn_gate.weight
++    "3c0f4e3649ca095228cb05a5c22eb63ef9bd23e86557116d8f799d83b17e6228", // blk.26.ffn_up.weight
++    "bdb66abd1b09386dd82d715bfd2bbe7381a0ec862144b49bf297d9c70113e7d9", // blk.27.ffn_gate.weight
++    "aea770bbc6c100cf7126d94b74b665c25148a006d1dc164c029fcd98db5e2624", // blk.27.ffn_up.weight
++    "862d1cf1188b4531b98c8f84a208635bc7ade5057fa652f99f6645a194b2fca0", // blk.28.ffn_gate.weight
++    "035ea87b78286b3f8ad04019ab8d23b0f7a73603cd8af349c329370206f52855", // blk.28.ffn_up.weight
++    "03f0e9f96ef106ca8235ec027fb475cb2d2d29360a63662bf23ad57189a59dcb", // blk.29.ffn_gate.weight
++    "3b967a05b3878d05313f03722aa33ecbe5726632593d98f851606e089349e1b6", // blk.29.ffn_up.weight
++    "1a3d1cf1ffe66c2f05645b30dfe728e4280c299dbeabed215d589a49ceaa73cc", // blk.30.ffn_gate.weight
++    "610b3fc9ed1f2386b3fa96548dead08ab81dcb0f694f5bff7fca7ec8bea9c1f0", // blk.30.ffn_up.weight
++    "4bd5663c0bdad9c8b530f96770d8ebfd6e2ee15dae0665b24e9c06f04df1214e", // blk.31.ffn_gate.weight
++    "a319f2b3f2463ae851657ea5d93547fc26f95c042bf49eb29f4e69a407399cab", // blk.31.ffn_up.weight
++    "c8cda66c0c8390b88ad2b65ab26f2e43173fd3c25651ce7b1fa49f9365f560d9", // blk.32.ffn_gate.weight
++    "c117d4f2a34485552dabd72f1cf754e20ef9509c25cd603fe17b5c68b92688aa", // blk.32.ffn_up.weight
++    "a50ad4377549fa0779fd4ca9fa845af087571297ab87f5b25a869ccd87789fa8", // blk.33.ffn_gate.weight
++    "aa7b80e56d756bf935427b61657c561a8c68143a976c8a942515f9a3ced44461", // blk.33.ffn_up.weight
++    "611bd5b83752594c8e95c3fc129fafaa65dadc22df31a76e2223195e22ca81a6", // blk.34.ffn_gate.weight
++    "e666084feba2d462c7dd5e627dde27769fdcea13939e16adf6c9f4c1baeedc77", // blk.34.ffn_up.weight
++    "05995d61172bdcfce9fa4cab19706d67878e3e5739135e4724c868b24421596e", // blk.35.ffn_gate.weight
++    "587e7b26c2f2531d6b53ea88a58e5dfa5e648748512f37efb7e0f51d2e8b5b61", // blk.35.ffn_up.weight
++    "f3e708d3e1e82e2da41a027d0bb6d7f821a984b48e668aee873038a0f68e7b47", // blk.36.ffn_gate.weight
++    "f45ecc1d4931a4a9cd2620d46af2fdbb66a6c50653858d08c34321a59a268f34", // blk.36.ffn_up.weight
++    "1c507e62e1deea67abed8034512b08be7137cb89312589e3c34f4fc9214680de", // blk.37.ffn_gate.weight
++    "36547ff4cb15dedf10f7285668e708fc3af63174f58d5b499aa841115d760981", // blk.37.ffn_up.weight
++    "049f815f7ef22d9995f68b381b1977c2db9be9fe522e2de6412c1a8130ff7c98", // blk.38.ffn_gate.weight
++    "16e7517719e4443b2de499d28ddee5c817ee27d1e93d2d735a002d18538c13ea", // blk.38.ffn_up.weight
++    "8051d6932d2960a2802c1943f41e0ea3ea49b16c6c995bcda07d294e6ab1c2d6", // blk.39.ffn_gate.weight
++    "1865adb425c4e343d944eb333b9c6e308eb1c747b0a61a322e5078ec3d3787c6", // blk.39.ffn_up.weight
++    "1c4d7199b8f46765958d8cee04efb587dbc51901cde179ea61ca833a169f9de0", // blk.40.ffn_gate.weight
++    "21e3bd3a77b1663c011b5b2ece1be1155c9bf4c211a0b16ef5e5a893230813b8", // blk.40.ffn_up.weight
++    "32fccc17814df96be113459c243d3d1f547b1b1a724c8b9cc6418990cdb960af", // blk.41.ffn_gate.weight
++    "a7713a623b490fb016a5169ae5a18fb24708d4b7d99545428122b1f0fac763f5", // blk.41.ffn_up.weight
++    "048ecbbb293692028e605b2523ab146d4454f8a604e6522907f83fa3ca69a921", // blk.42.ffn_gate.weight
++    "b07de4ddc5b1bf15103f5af9fe8b913433ee88e1dde5d11d64a6f9eb2f7d08a5", // blk.42.ffn_up.weight
++    "afbb4b926d47831f3cd6e84304cbb8bb7a44c3a672627b62371f763e1f5166cb", // blk.43.ffn_gate.weight
++    "416849b5f30a3947938220c387953dcc99ad70f39e5f637ee8465d6bfd2cad4f", // blk.43.ffn_up.weight
++    "ebd2b03a59f4824bc3e288b1ca46839258d71761ad4e03cdf4874b6152b2b2ee", // blk.44.ffn_gate.weight
++    "4270b25877456d95b3f6a976a5484f0a3fad49abe02f53de2da163e25a45fc78", // blk.44.ffn_up.weight
++    "726b26dc9af8f79fcdb9c299f25c701233feff59b5ad39dd0026649fc8ffe3c9", // blk.45.ffn_gate.weight
++    "b40aff8871c7d8f5d1b0e83340f13b9fc2dbb752d18f3be8c29035de309fbcd8", // blk.45.ffn_up.weight
++    "43adde2668d9aff7416b1a86610f3358b6e03f401f813ec742753a0fb5b8bcad", // blk.46.ffn_gate.weight
++    "63a50b76d359458459b928c35a582abc0f93900870c0636d3c6c6c4145e3d755", // blk.46.ffn_up.weight
++    "293c79eff7c096994df528e4287eada3850d4da3370c456ac0ded88e51c0d7c4", // blk.47.ffn_gate.weight
++    "3f095106d75cbec6fe48abbc37ef2f988ccaca1f2778bea3e706db6c933eac9c", // blk.47.ffn_up.weight
++    "e5dc7d7f59f399bdba40e2983b8cb779d3f72d595606899dfd28e41ac2a459ed", // blk.48.ffn_gate.weight
++    "09f838db4f002659b6c8e6a8b82cc6a945aecffd5e81d58df6f982f42864ed9c", // blk.48.ffn_up.weight
++    "0a2786180fe7ddbdb5e9e0d57ba78cd4d5f9c3f44dc862536e5259e92a7d59aa", // blk.49.ffn_gate.weight
++    "59722d3a0179bbfcfff5e14471ccdc5a200c8d656f1a07751814f2f0a7b72183", // blk.49.ffn_up.weight
++    "14dabebc413c2952af90fc6c1855767a2cbf711b2efa7b604dc52f8d6dbe6d5b", // blk.50.ffn_gate.weight
++    "093c2b855786f9fc6daceb558779d3a75d6fa17f8d58fe2410be6e67bbf1e75b", // blk.50.ffn_up.weight
++    "5ae86e87305183f79822062879bbd46b08a60c7f89cf734ff1dbc558496064fe", // blk.51.ffn_gate.weight
++    "47c0b14fea8f8768674b091a8d878b5459db7b3a93d4a8d5ffb56495ad3043a8", // blk.51.ffn_up.weight
++    "0ff8cb9670c2f58076b0369ff26d9200aa1987b66c3c3f98a8ef6fe5f4bd5118", // blk.52.ffn_gate.weight
++    "a797436715976ba2d750ce987f3e8036894ddd8be90fd0176d3645bbc81ab7d5", // blk.52.ffn_up.weight
++    "c330eae88b2ad010a259f7d38c594293aba581933a11719c0deccdf74be79f00", // blk.53.ffn_gate.weight
++    "4c9995879b41509e4d8698be3ea8c18943f4c771b0dfade7ce8bcdb54551f444", // blk.53.ffn_up.weight
++    "59c6c95d1fac4647aecacfa5b93c24017e57d8a0f1ed8d643b9938da66f0c9c5", // blk.54.ffn_gate.weight
++    "9a7aad91efbf274d2a42d0db6d4cb223e1ccf0a78f50168839c4b623f4123752", // blk.54.ffn_up.weight
++    "1548a85bf69ff40d9776958c3a48eb8216d8080814b1ef4e3769c9d5cbc71f1d", // blk.55.ffn_gate.weight
++    "a11631d5fe4c04522afd30255f7e54416796495e35425d47a184785825a68af8", // blk.55.ffn_up.weight
++    "d92b0d211d84c5ea3b8a1a1adcde0088b6162ec02b763c4188c70758c9488db5", // blk.56.ffn_gate.weight
++    "a2e193e80521f25e3f28bd61eb162ef294adb3974feebf7b4385c8271911e722", // blk.56.ffn_up.weight
++    "dc7b301ae13fb91d7b86e40fb63689ee43ca9fc1600fd659f9c84c5f5ed2ec00", // blk.57.ffn_gate.weight
++    "55f7f5aa7b66c85fc9ae43f2983a169368ff2c5865503b6a4fdedd573d827c0d", // blk.57.ffn_up.weight
++    "137e430f4f133ebff219f0aa7989666873b32d41b0c90573ebd2fbb726f6d41c", // blk.58.ffn_gate.weight
++    "f5666713cd430604d86cbbe32217fc4f477bc74f4d3813e43d944ab3fb108e8b", // blk.58.ffn_up.weight
++    "a39b85453d3c86e9cd336868d090c49dad72a77c1d366caf7247854d250bddd7", // blk.59.ffn_gate.weight
++    "a682102d9253fea35c85e24b94613ad59e56d3255191a1c279e7f46880d2456f", // blk.59.ffn_up.weight
++    "11af9ba4ead7943fac1fd2222e4b5eb6280e4ca0d8990d54f5b7c6a4ffc197f8", // blk.60.ffn_gate.weight
++    "cc22a190724c2494d8ce6d1ae114763e2757495ca486b73a03e404b4780a7d9c", // blk.60.ffn_up.weight
++    "296cb3d6214bcf78bd512f00b14bcf344f43bc07377bf0c179c00738c4ca8966", // blk.61.ffn_gate.weight
++    "b7dd4810120ea2dfc4a752c21eb8f196245107af92108cfb51cd8e98d3c4d123", // blk.61.ffn_up.weight
++    "f2e3a8d52f46d8a3ef07e87cfb269b46261643303f09db4f737f75e418869075", // blk.62.ffn_gate.weight
++    "d28c525f70da4236a68df5f2a79d3db5ad6a71d595f989541f8f7c79e79a3158", // blk.62.ffn_up.weight
++    "8e3ca437e77feb04f245c511dfdfdd77e340c7ce8411a7d6875b970e5daa53d9", // blk.63.ffn_gate.weight
++    "902995024d950ec9aa8abe206647d81ab870b43336b918c001e6bf202168bbec", // blk.63.ffn_up.weight
++    "29981f9fc2ba6d74c2bff60c599669c38c1a1f28bd29525c6b8ca275e083a9d4", // blk.64.ffn_gate.weight
++    "27bdec0db4b6dceb1ac33f1d38c9debc52254f502380a7024323d9ebfa51b8fb", // blk.64.ffn_up.weight
+--- a/dense-n3-970.cuh
++++ b/dense-n3-970.cuh
+@@ -7,3 +7,11 @@
+ __attribute__((visibility("hidden"))) bool dense_n3_970_dispatch(
+         const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * dst,
+         const void * q8, float * out, size_t q8_bytes, int logical_device, int stream_number, cudaStream_t stream);
++__attribute__((visibility("hidden"))) cudaError_t dense_recurrent_gate_970_launch(
++        const void * weight, const void * q8, float * dst, cudaStream_t stream);
++__attribute__((visibility("hidden"))) void dense_recurrent_gate_970_dispatch(
++        const ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const ggml_tensor * input,
++        const void * q8, size_t q8_bytes, const float * out, bool is_qkv, cudaStream_t stream);
++__attribute__((visibility("hidden"))) bool dense_recurrent_gate_970_publish(
++        const ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const ggml_tensor * input,
++        float * out, cudaStream_t stream);
+--- a/dense-n3-970.inc
++++ b/dense-n3-970.inc
+@@ -1,4 +1,6 @@
+ // Private host-only state for the single-model dual-Maxwell proof.
++#include "dense-paired-ffn-sha-ni.h"
++
+ namespace {
+ constexpr int main_gpu = 0;
+ constexpr int tail_gpu = 1;
+@@ -14,6 +16,7 @@
+ constexpr size_t output_width = 2176 * sizeof(float);
+ constexpr size_t output_bytes = output_width * 3;
+ constexpr size_t floor_bytes = 500000000;
++constexpr size_t paired_gtx_floor_bytes = 256000000;
+ constexpr const char * main_uuid = "GPU-00000000-0000-0000-0000-000000000001";
+ constexpr const char * tail_uuid = "GPU-00000000-0000-0000-0000-000000000002";
+ 
+@@ -144,10 +147,10 @@
+     return current;
+ }
+ 
+-size_t dense_n3_free_memory() {
++size_t dense_n3_free_memory(size_t floor = floor_bytes) {
+     size_t free = 0, total = 0;
+     DENSE_N3_CUDA(cudaMemGetInfo(&free, &total));
+-    dense_n3_require(free >= floor_bytes, "500000000-byte CUDA free-memory floor");
++    dense_n3_require(free >= floor, "CUDA free-memory floor");
+     return free;
+ }
+ 
+@@ -199,6 +202,17 @@
+ }
+ 
+ #include "dense-n1024-970.inc"
++
++constexpr size_t paired_row_bytes = paired_tail * row;
++constexpr size_t paired_weight_offset = weights - paired_row_bytes;
++constexpr size_t paired_suffix_offset = paired_row_bytes - tail_bytes;
++static_assert(paired_weight_offset == 38338560 && paired_suffix_offset == 5529600 &&
++              paired_weight_offset + paired_suffix_offset == tail_offset && paired_suffix_offset % 16 == 0);
++constexpr const char * paired_tail_hashes[] = {
++#include "dense-n1024-paired-tails.inc"
++};
++static_assert(sizeof(paired_tail_hashes) / sizeof(*paired_tail_hashes) == 2 * layers);
++
+ 
+ struct DenseN3Binding {
+     const ggml_tensor * tensor = nullptr;
+@@ -220,8 +234,13 @@
+ struct DenseN3Mirror {
+     ggml_backend_buffer_t owner;
+     std::array<DenseN3Binding, 2 * layers> bindings{};
+-    std::unique_ptr<unsigned char[]> readback{new unsigned char[tail_bytes]};
+-    std::unique_ptr<unsigned char[]> source_tail{new unsigned char[tail_bytes]};
++    const size_t packed_stride = dense_paired_enabled() ? paired_row_bytes : tail_bytes;
++    const size_t packed_bytes = 2 * layers * packed_stride;
++    std::unique_ptr<unsigned char[]> readback{new unsigned char[packed_stride]};
++    std::unique_ptr<unsigned char[]> source_tail{new unsigned char[packed_stride]};
++
++    char * wide_tail(int index) const { return slab + static_cast<size_t>(index) * packed_stride; }
++    char * incumbent_tail(int index) const { return wide_tail(index) + packed_stride - tail_bytes; }
+     char * slab = nullptr;
+     cudaStream_t copy_out = nullptr;
+     cudaStream_t tail_work = nullptr;
+@@ -258,9 +277,20 @@
+         cudaFuncAttributes main_attr{}, tail_attr{};
+         DENSE_N3_CUDA(dense_n3_970_kernel_attributes(&main_attr));
+         tail_context = dense_n3_primary(tail_gpu);
+-        dense_n3_require(dense_n3_free_memory() >= floor_bytes + slab_bytes + 2 * (q8_bytes + 3 * output_pitch),
+-                "GTX mirror allocation runway");
+-        DENSE_N3_CUDA(cudaMalloc(&slab, slab_bytes));
++        const size_t n3_bytes = 2 * (q8_bytes + 3 * output_pitch);
++        const size_t incumbent_prefill = prefill_x_bytes + prefill_y_bytes + prefill_w_bytes + prefill_workspace_bytes;
++        const bool pair = dense_paired_enabled();
++        // Keep the incumbent's original pre-allocation runway. Combined allocations
++        // use the shadow's separate physical GTX reserve.
++        const size_t gtx_free = dense_n3_free_memory();
++        dense_n3_require(gtx_free >= floor_bytes + slab_bytes + n3_bytes +
++                (pair ? incumbent_prefill : 0), "incumbent GTX mirror and scratch runway");
++        if (pair) {
++            const size_t combined = packed_bytes + n3_bytes + incumbent_prefill +
++                    paired_expanded_bytes - prefill_w_bytes + paired_gtx_bytes;
++            dense_n3_require(gtx_free >= paired_gtx_floor_bytes + combined, "combined paired GTX memory runway");
++        }
++        DENSE_N3_CUDA(cudaMalloc(&slab, packed_bytes));
+         DENSE_N3_CUDA(cudaStreamCreateWithFlags(&tail_work, cudaStreamNonBlocking));
+         for (auto & slot : slots) {
+             DENSE_N3_CUDA(cudaMalloc(&slot.device_x, q8_bytes));
+@@ -276,7 +306,7 @@
+         if (dense_prefill_arm() == 1) {
+             prefill = std::make_unique<DensePrefillScratch>(main_context, tail_context, tail_work);
+         }
+-        tail_free = dense_n3_free_memory();
++        tail_free = dense_n3_free_memory(pair ? paired_gtx_floor_bytes : floor_bytes);
+         setup_us = ggml_time_us() - start;
+     }
+ 
+@@ -285,6 +315,11 @@
+         scope.select(main_gpu, main_context);
+         DENSE_N3_CUDA(cudaStreamSynchronize(copy_in));
+         DENSE_N3_CUDA(cudaStreamSynchronize(copy_out));
++        if (prefill && prefill->paired) {
++            scope.select(tail_gpu, tail_context);
++            DENSE_N3_CUDA(cudaStreamSynchronize(tail_work));
++            scope.select(main_gpu, main_context);
++        }
+         prefill.reset();
+         DENSE_N3_CUDA(cudaStreamDestroy(copy_in));
+         DENSE_N3_CUDA(cudaStreamDestroy(copy_out));
+@@ -331,43 +366,54 @@
+             ggml_is_contiguous(tensor) && ggml_nbytes(tensor) == weights;
+ }
+ 
+-bool dense_n3_digest(const void * data, const char * expected) {
++bool dense_n3_digest(const void * data, size_t bytes, const char * expected, bool replace) {
+     unsigned char hash[32];
+     char text[65];
+-    sha256_hash(hash, static_cast<const unsigned char *>(data), tail_bytes);
++    if (!replace || !dense_paired_ffn_sha256_try(hash, data, bytes)) {
++        sha256_hash(hash, static_cast<const unsigned char *>(data), bytes);
++    }
+     dense_n3_hex(hash, sizeof(hash), text);
+     return strcmp(text, expected) == 0;
+ }
+ 
+ void dense_n3_upload(DenseN3Mirror & state, ggml_tensor * tensor, const void * data, int index) {
+-    const unsigned char * tail = static_cast<const unsigned char *>(data) + tail_offset;
++    const unsigned char * tail = static_cast<const unsigned char *>(data) + weights - state.packed_stride;
+     const int64_t before_validation = ggml_time_us();
+     dense_n3_require(!state.bindings[index].tensor && dense_n3_pointer(tensor->data, main_gpu, state.main_context),
+             "source tail owner or duplicate");
+-    memcpy(state.source_tail.get(), tail, tail_bytes);
++    memcpy(state.source_tail.get(), tail, state.packed_stride);
+     const unsigned char * const snapshot = state.source_tail.get();
+-    dense_n3_require(dense_n3_digest(snapshot, dense_n3_tails[index].sha), "immutable source tail hash");
++    const bool replace = dense_paired_mode() == DensePairedMode::replace;
++    dense_n3_require(dense_n3_digest(snapshot + state.packed_stride - tail_bytes, tail_bytes, dense_n3_tails[index].sha, replace), "immutable source tail hash");
++    if (dense_paired_enabled()) {
++        dense_n3_require(dense_n3_digest(snapshot, state.packed_stride, paired_tail_hashes[index], replace),
++                "paired4096 immutable wide tail hash");
++    }
+     state.validation_us += ggml_time_us() - before_validation;
+     const int64_t before_copy = ggml_time_us();
+     {
+         DenseN3DeviceScope scope;
+         scope.select(tail_gpu, state.tail_context);
+-        char * target = state.slab + static_cast<size_t>(index) * tail_bytes;
+-        DENSE_N3_CUDA(cudaMemcpy(target, snapshot, tail_bytes, cudaMemcpyHostToDevice));
+-        DENSE_N3_CUDA(cudaMemcpy(state.readback.get(), target, tail_bytes, cudaMemcpyDeviceToHost));
++        char * target = state.wide_tail(index);
++        DENSE_N3_CUDA(cudaMemcpy(target, snapshot, state.packed_stride, cudaMemcpyHostToDevice));
++        DENSE_N3_CUDA(cudaMemcpy(state.readback.get(), target, state.packed_stride, cudaMemcpyDeviceToHost));
+     }
+     state.copy_us += ggml_time_us() - before_copy;
+     const int64_t before_readback = ggml_time_us();
+-    dense_n3_require(memcmp(state.readback.get(), snapshot, tail_bytes) == 0, "GTX tail readback mismatch");
++    dense_n3_require(memcmp(state.readback.get(), snapshot, state.packed_stride) == 0, "GTX tail readback mismatch");
+     state.validation_us += ggml_time_us() - before_readback;
+     state.bindings[index] = {tensor, tensor->data};
+     if (++state.uploaded == 2 * layers) {
+         state.readback.reset();
+         state.source_tail.reset();
++        if (dense_paired_enabled()) {
++            GGML_LOG_INFO("dense_n1024_paired4096 mirror tails=%zu stride=%zu suffix=%zu upload=%zu readback=%zu\n",
++                    state.uploaded, state.packed_stride, paired_suffix_offset, state.packed_bytes, state.packed_bytes);
++        }
+         GGML_LOG_INFO("dense_n3_970 ready tails=%zu pairs=%d upload_bytes=%zu readback_bytes=%zu setup_us=%" PRId64
+                 " copy_us=%" PRId64 " validate_us=%" PRId64 " main_free=%zu gtx_free=%zu binary=52,52"
+                 " digest=26400719bca5da17588d84f70206f438dfdf95bde6b3f70e1a0b04124980e0ef\n",
+-                state.uploaded, layers, slab_bytes, slab_bytes, state.setup_us, state.copy_us, state.validation_us,
++                state.uploaded, layers, state.packed_bytes, state.packed_bytes, state.setup_us, state.copy_us, state.validation_us,
+                 state.main_free, state.tail_free);
+     }
+ }
+@@ -421,7 +467,7 @@
+     DenseN3DeviceScope scope;
+     if (!state.request_memory_printed) {
+         scope.select(tail_gpu, state.tail_context);
+-        const size_t gtx_free = dense_n3_free_memory();
++        const size_t gtx_free = dense_n3_free_memory(dense_paired_enabled() ? paired_gtx_floor_bytes : floor_bytes);
+         scope.select(main_gpu, state.main_context);
+         const size_t main_free = dense_n3_free_memory();
+         GGML_LOG_INFO("dense_n3_970 dispatch_memory main_free=%zu gtx_free=%zu\n", main_free, gtx_free);
+@@ -443,8 +489,8 @@
+     scope.select(tail_gpu, state.tail_context);
+     DENSE_N3_CUDA(cudaStreamWaitEvent(state.tail_work, slot.host_x_ready, 0));
+     DENSE_N3_CUDA(cudaMemcpyAsync(slot.device_x, slot.host_x, q8_bytes, cudaMemcpyHostToDevice, state.tail_work));
+-    DENSE_N3_CUDA(dense_n3_970_launch(544, state.slab + static_cast<size_t>(index) * tail_bytes,
+-            state.slab + static_cast<size_t>(index + 1) * tail_bytes, slot.device_x, slot.device_y, state.tail_work));
++    DENSE_N3_CUDA(dense_n3_970_launch(544, state.incumbent_tail(index),
++            state.incumbent_tail(index + 1), slot.device_x, slot.device_y, state.tail_work));
+     DENSE_N3_CUDA(cudaMemcpy2DAsync(slot.host_y, output_width, slot.device_y, output_pitch,
+             output_width, 3, cudaMemcpyDeviceToHost, state.tail_work));
+     DENSE_N3_CUDA(cudaEventRecord(slot.host_y_ready, state.tail_work));
+--- /dev/null
++++ b/dense-paired-ffn-sha-ni.c
+@@ -0,0 +1,113 @@
++#include "dense-paired-ffn-sha-ni.h"
++
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++#include <cpuid.h>
++#include <immintrin.h>
++#include <stdint.h>
++#include <string.h>
++
++// The baseline dispatcher uses CPUID directly and does not add a compiler CPU
++// model initializer to the shared object. SSE2 is in the x86-64 baseline.
++static bool sha_ni_supported(void) {
++    unsigned eax, ebx, ecx, edx;
++    if (__get_cpuid_max(0, NULL) < 7) {
++        return false;
++    }
++    __cpuid(1, eax, ebx, ecx, edx);
++    if (!(ecx & bit_SSSE3)) {
++        return false;
++    }
++    __cpuid_count(7, 0, eax, ebx, ecx, edx);
++    return (ebx & bit_SHA) != 0;
++}
++
++// FIPS 180-4 section 4.2.2 round constants, in round order.
++static const uint32_t round_constants[64] = {
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++};
++
++static __attribute__((target("sha,ssse3"), always_inline)) inline
++void sha_ni_blocks(__m128i * abef, __m128i * cdgh, const unsigned char * data, size_t blocks) {
++    const __m128i big_endian_words = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++    for (size_t block = 0; block < blocks; ++block, data += 64) {
++        const __m128i initial_abef = *abef;
++        const __m128i initial_cdgh = *cdgh;
++        __m128i words[4];
++        for (size_t group = 0; group < 4; ++group) {
++            words[group] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i_u *)(data + 16 * group)),
++                                           big_endian_words);
++        }
++
++        // SHA256MSG1/MSG2 update the four-word schedule ring. Two SHA256RNDS2
++        // instructions consume each group. All arithmetic is integer modulo
++        // 2^32, with only SHA, SSSE3 and baseline x86-64 instructions.
++        #pragma GCC unroll 16
++        for (size_t group = 0; group < 16; ++group) {
++            const size_t slot = group % 4;
++            if (group >= 4) {
++                const __m128i previous = words[(slot + 3) % 4];
++                const __m128i w_minus_7 = _mm_alignr_epi8(previous, words[(slot + 2) % 4], 4);
++                const __m128i partial = _mm_sha256msg1_epu32(words[slot], words[(slot + 1) % 4]);
++                words[slot] = _mm_sha256msg2_epu32(_mm_add_epi32(partial, w_minus_7), previous);
++            }
++            const __m128i k = _mm_loadu_si128((const __m128i_u *)(round_constants + 4 * group));
++            const __m128i rounds = _mm_add_epi32(words[slot], k);
++            *cdgh = _mm_sha256rnds2_epu32(*cdgh, *abef, rounds);
++            *abef = _mm_sha256rnds2_epu32(*abef, *cdgh, _mm_shuffle_epi32(rounds, 0x0e));
++        }
++        *abef = _mm_add_epi32(*abef, initial_abef);
++        *cdgh = _mm_add_epi32(*cdgh, initial_cdgh);
++    }
++}
++
++static __attribute__((target("sha,ssse3"), noinline))
++void sha_ni_hash(unsigned char hash[32], const unsigned char * data, size_t bytes) {
++    // SHA256RNDS2 requires F,E,B,A and H,G,D,C in low-to-high lanes.
++    static const uint32_t initial_abef[4] = {0x9b05688c, 0x510e527f, 0xbb67ae85, 0x6a09e667};
++    static const uint32_t initial_cdgh[4] = {0x5be0cd19, 0x1f83d9ab, 0xa54ff53a, 0x3c6ef372};
++    __m128i abef = _mm_loadu_si128((const __m128i_u *) initial_abef);
++    __m128i cdgh = _mm_loadu_si128((const __m128i_u *) initial_cdgh);
++    sha_ni_blocks(&abef, &cdgh, data, bytes / 64);
++
++    unsigned char tail[128] = {0};
++    const size_t remaining = bytes % 64;
++    const size_t tail_bytes = remaining < 56 ? 64 : 128;
++    if (remaining) {
++        memcpy(tail, data + bytes - remaining, remaining);
++    }
++    tail[remaining] = 0x80;
++    const uint64_t bit_count = (uint64_t) bytes * 8;
++    for (size_t i = 0; i < 8; ++i) {
++        tail[tail_bytes - 1 - i] = (unsigned char) (bit_count >> (8 * i));
++    }
++    sha_ni_blocks(&abef, &cdgh, tail, tail_bytes / 64);
++
++    // Reassemble A through H and serialize each word in big-endian order.
++    const __m128i big_endian_words = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++    const __m128i abcd = _mm_shuffle_epi32(_mm_unpackhi_epi64(abef, cdgh), 0xb1);
++    const __m128i efgh = _mm_shuffle_epi32(_mm_unpacklo_epi64(abef, cdgh), 0xb1);
++    _mm_storeu_si128((__m128i_u *) hash, _mm_shuffle_epi8(abcd, big_endian_words));
++    _mm_storeu_si128((__m128i_u *) (hash + 16), _mm_shuffle_epi8(efgh, big_endian_words));
++}
++#endif
++
++bool dense_paired_ffn_sha256_try(unsigned char hash[32], const void * data, size_t bytes) {
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++    if ((bytes == 2176u * 2880u || bytes == 4096u * 2880u) && sha_ni_supported()) {
++        sha_ni_hash(hash, data, bytes);
++        return true;
++    }
++#else
++    (void) hash;
++    (void) data;
++    (void) bytes;
++#endif
++    return false;
++}
+--- /dev/null
++++ b/dense-paired-ffn-sha-ni.h
+@@ -0,0 +1,20 @@
++#ifndef DENSE_PAIRED_FFN_SHA_NI_H
++#define DENSE_PAIRED_FFN_SHA_NI_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Compute the digest only for the 2,176-row suffix and 4,096-row FFN mirror on a
++// supported CPU. On false, the caller must use the existing scalar SHA-256.
++__attribute__((visibility("hidden")))
++bool dense_paired_ffn_sha256_try(unsigned char hash[32], const void * data, size_t bytes);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+--- /dev/null
++++ b/dense-recurrent-gate-970-weights.inc
+@@ -0,0 +1,48 @@
++    {0, "51a246eae5a730de44a28b717a2be871962044b800e5a972495bf087deef26b1", "1d9ed5ffebbcf934ec1e207fd016805df9a8a3b09d1969ba371fd88e0a1abdfa"},
++    {1, "efc7201f0c0d83e00fad017f655c9d53a08fc7ab81b49bbdfb9b7c39a997d523", "bd66ca2ebdf556c812ec685ed5d4463aa789aa46a804731a0cb8c003c667a57a"},
++    {2, "a82f4d32d4d5cf94127256c6a8cb143bed18d0fe0c7522e075a3dd5f876154f0", "85b4dd1a96313f1d3b3e9bc124cfe70a38320b9c2faac28bb5eb4d9e00eec8ab"},
++    {4, "9abd0852fb0ace2f44f338b109ca729997f710c0b6342191a32ab6664a2c5dfe", "5ae87e13096959b00c539fda70c04dd97431ad17fea4a71715fa56baa79d7200"},
++    {5, "5ca2ca471d5cdac2f2a7436473c60255599983162b65d1869af599e66cc7d354", "ec23ac6417d50d11991707fecd4314c75763c3f8ab9b7412cfa8ae3a49b4f0d2"},
++    {6, "0c8c286c03e39864fc8977e1a8b753c6dc43e00eb7a89d8369bffe3a5f567153", "4277735b377d4e12a2d7773636cfaf73460bc82cb659d790dcca36d1cebc3d5c"},
++    {8, "a02df9d775a27644dd5ea0005930d3fd4b0f61ce777d703bee670141493a0e6b", "b214a63a38418a2d233c1a82c0292b5d7cc966a7cc99960d75898e9d7f827600"},
++    {9, "1af35a6566ed06eebb1271b3888fde1c523a3fc77c2bd7aae2f7a35d8b5275fa", "a15ffe55833e96e53190f45b08bf726dd56fe94eb0534614f1581e6dcebd33eb"},
++    {10, "48c07be989f30b594903fd50e3853dd6b326a4a6ac192023da4d8b774bedca22", "13358717a0ebbe693baef7bec0629b3df40934a319bc6c3e8618a0572cadb4f8"},
++    {12, "fa03334631a1e1a994313b5f2df6fdde9c6c2c8a438436b871cb73140e71e0c6", "c8668cfa7d6c3838f56039139b058fd0202ea6d60d39206525525ac17786f51b"},
++    {13, "550c4ea35f4549093fe522b1e740ba93fa34bcb580cfc5b6bd4d10ca8c559008", "4f7a3715025823a86657f5750084f2d4b8e10d817b90f3669f82adcb752759f0"},
++    {14, "2fb1388e517fc3cadf08b796ef20d55f275abfca070a7d80e8bad8e4f5c2b5a9", "913bdbef6e10ec2aa92987571fa609627c36210f706633369e219af517336b68"},
++    {16, "98026234fbf7d9860384639d33f13d9c66b8f655edb9e3da69c11860234c80fc", "8cb0a6520ccd0553d1dbd84bfbe9249408ced71ea3a3aa10fd486c043cbd8f7d"},
++    {17, "a5190f770417cf929352b2cabe489100fb0107d09193a61340c6945dc637cf63", "a6fadc7751df057cda034e341145dbdeca4d709880ee6227d069027a9454b3ea"},
++    {18, "134e2f305a11d4555a3226295a125aad5bf1f52fbbd57074256667d450316ea8", "42cbe215496f8554da999dac283fde30250150eee8dc042c4b51f4debfcc05a7"},
++    {20, "92d8e41a55b099899d7786b365776d45a59814a12e070a096724bb0ee820f3c4", "607b397f58e67c3165fbb8bc55f63d2be8c726f31ac5595c344198c6b2ccb3d4"},
++    {21, "f814f3080b570beb98559ead7654def324b89deb5245debeea7997cad7e0e915", "567fdae27f53a38e08599edcb57b11ffb9e0ddba8e8d0f9baac5058bc4886d15"},
++    {22, "1fe6f8bb5927c068bfec777ab4126f44727529df533f8360d199aaa59e954e56", "b128b06ed27bd62446f0ba772a00f7d3b0475f3d43c8ceff6e990bf890e7ee8f"},
++    {24, "54c77a7131fcb3d30e6be85e1c28328e62d23e0efb2fc508f810309a2b25119c", "e0108962cbdf2b2c59893597a10eed9e9cacbf2d73efb8e352b432bff79dfda6"},
++    {25, "ca9ce6b9c9e26cad90b80c4f4dbe8a69855964a404a3ecbd6b6186cafc57f3cf", "f43519e05467c43544080719d425e598ec86221790fe3f9138376b25f45063d5"},
++    {26, "8fba226a805e5ba73ad54583b2ec15f40fdefae7b70399390a60a0256f78cd3a", "28ab66326bd643543b1a69aca9b63b0266c826a64aaa5cf9bad46a429c20a3e2"},
++    {28, "8bac423fe8d12377786f8ac28b94a961628ea361ec00dfb21383eb647c126e99", "ed056bba742a1d843b92b051de293af4a7e2a871999d62a7de2d27373d88a5cf"},
++    {29, "eb719ac58cc9f46d5fb1baf49c4c7d686f9d57b72f1afc75719d3121d4f0e884", "5705022c184eaec137bb4fab4def3cbf24b4dcf4c1edc69664e54d1a34dd828f"},
++    {30, "d55f54eec8e813f08556ba4973bb3ad90583bc7bfc034040077c9bb77b5b2b3b", "d7daf98e55a6f87954662dfb89974bcb448c62ce43b3cf426b328b53122fab72"},
++    {32, "057950a295a006a2f1057645c670aa66a1fad8be3b33ac9cb36c5688f3fe399f", "8c444d5f1e00581cfc3d237e61686b6dc6872cbcca3cc92733be7ca3388e8099"},
++    {33, "2d158a6fc8726d161638a7e20b279292ae7926404fa4012f9943c5b39062e3f4", "0166a5800860ce5cc59ea9e3f53903bf46772d73b0874d0089ec4768e26ea204"},
++    {34, "bd1615f6a9f16463a7f7fe958aa868487516d2f19d00257bbafbca3f0d1c0752", "63d60f8ab85ea6a290877063dcba96ff442d6e094a315a2c5057ccbf910db937"},
++    {36, "f49a7dfa63c63234b3389493f16de7c2064c1949a4fd8038cf3c53a4637cf7bb", "b6887ed99cc42a9508c8df132967012eeb5bdb276d99d78385c8b02bb175656d"},
++    {37, "c4a350ebf7064a2abf68840e2bad570e3a15a3b87c0e2943a71e1f10c0e61de8", "bff56d6c746be270e6cf496a75dbc54a2ab623c4c8b0b40f55bf1ff3be9888fa"},
++    {38, "4b06e137deb603337ad2b656e88efc86692c24432c61df79a952badf239a620d", "9a46b6129d0e2b69c63600736f0179986ff53d9b2e84e3f017521ad59cd1b231"},
++    {40, "b87f60e09d99413bd8ff16f485f4720718de7d2ab109df04a836aa432188d3ba", "2a2c7a72944efc713cd6dc6037296ca1bbd64eca62352e5ef27c2548b218f710"},
++    {41, "d4e0face1fa3458efc7db3ff4f5f3ad40f6e73bcbf2e158cfd5297f96bbac2d7", "78bb3d98e297ce28c5038a37ab829ac67c66e443e56bc386193482c88891afeb"},
++    {42, "5a2fe4534d98cee044222fab5e647fe4f62994e079749ef9e4f2020876623a13", "3d64d3d0b95d08e01e9bc5cfe9da5b9f974d4006f15c92738b166c7441abc406"},
++    {44, "1be482366a332a6424919b9c3df81ca332452671200f586c15cff3a51c8ebb4b", "ff0de534a56c012e2ab9d70992ec497cbcf85df69a549bb8125f76d59c3c336b"},
++    {45, "8aaa58233cd328b496ca0058c94adeb49781054564142c36a04dab4b57db695e", "2d5bebb878bec90de58758e3a4cacbeaf8f92a712d67adeb32232d40531086f0"},
++    {46, "f81a532944d4031ec34b581115f579f24ee5ceb68e9255b454d77c72f2a7c0c4", "c4a142a7419b7c6e3a80ba25c48903c9bed7a6a0b28c8ca5b11f7d99e16360ec"},
++    {48, "948ee3c5f1edba415ee4f5fd586df1e524cff9bda8039ad61840934995168b2c", "07855db840842548149c30b1d404a973f7b01ffd74bd322c3c07747441f70427"},
++    {49, "f202197248eb02f0af6301f97fadbe6d04ee63cd317f54a599e670e7c9757907", "df450025fe7484a7ee78b2c1e7c6aa2d60cc6b8226939d57bb80d7f2a37d79c9"},
++    {50, "acc1881d87f73e37928f88499b50bd39d9c8ddba1b42fec1423bc722e5913f44", "00208fbac6a5bc0deb2e8c5211e815d8284426f933c0e46856d891bc3e36067b"},
++    {52, "b1a0147ff4a17ed041bffeff0d2b38da54c3c9b697ab08cd22ccc9167a211bf4", "2c3c4baee5ab4e33e25b893eb35c60e48ab6d6644a74a286aed9171b490e4fe2"},
++    {53, "b466d74d2560ca06f2a98e8900cc57f0d77eba2469862f8ff59831d177797e7d", "f7ee7ec98b56f74dfcda841cdf19ad2f7e3d0c4a585ef0feb1976d673265c705"},
++    {54, "326dd52fe5e181188ec2235951a428b50db289f5bd9001a7eb046f898943b112", "9cee508b4fd821e41241257e83d368886bb1643235a803f3e68013ee6e00c6aa"},
++    {56, "207525940dcb51fcadec5ba950ebb4261b06a5d90ee10ee8cf006894ea6ac4b5", "dd68471fcaad7eefbb8ae62fa30f9c856650b67b7b4f782d28988e916c816989"},
++    {57, "eacd81bc1f6ca440229c73a15c7fdb5c0bedd6298f3ceb0cddd81eb8ef33cbaf", "7766b2640db2a1f5fc33f2995ae8703d60c2d56a6be814a7754b08c3055f5247"},
++    {58, "a10005125fafb6ef7cfb79b511cc218063b02cea11be0c0ca29ee98d96d1802b", "7ae588080b08a6322e26c00e66c1e578e6d73b0b690c993088f30ece64689abd"},
++    {60, "378c2e3fa34997cd8c04c3c4ed220d349be92be2e5cbd9e728146add7b0c274c", "18728160a1947f826a0cf0191e0a9b827a689ca5fed79f660a9f9fc1478dd014"},
++    {61, "131cb338483edfcae6ab01bde8ba1fe8f44944b00def71d700db8dc546c394f2", "411f7438fa164a239de6caefc584a353c33374f66206cb30723ce2acdc551489"},
++    {62, "a426453de16538bbc43ac3571f46c6b1333aa892692db50ca8f5e4b263054fba", "3e2ef49e0d974b4abd5dd9cf2039cb66b91d72b467f4901d6df5e632726d7080"},
+--- /dev/null
++++ b/dense-recurrent-gate-970.inc
+@@ -0,0 +1,475 @@
++// Private c594 recurrent gate, evaluated in the original graph schedule.
++#include "dense-recurrent-gate-sha-ni.h"
++
++namespace {
++
++constexpr size_t recurrent_q8_bytes = 17280;
++constexpr size_t recurrent_gate_words = 18432;
++constexpr size_t recurrent_gate_bytes = recurrent_gate_words * sizeof(uint32_t);
++constexpr size_t recurrent_gate_weight_bytes = 6144 * 2880;
++constexpr size_t recurrent_qkv_weight_bytes = 10240 * 2880;
++struct RecurrentGateWeight {
++    int layer;
++    const char * gate_sha;
++    const char * qkv_sha;
++};
++constexpr RecurrentGateWeight recurrent_gate_weights[] = {
++#include "dense-recurrent-gate-970-weights.inc"
++};
++constexpr size_t recurrent_layers = sizeof(recurrent_gate_weights) / sizeof(*recurrent_gate_weights);
++constexpr size_t recurrent_mirror_bytes = recurrent_layers * recurrent_gate_weight_bytes;
++static_assert(recurrent_layers == 48 && recurrent_mirror_bytes == 849346560 && recurrent_gate_bytes == 73728);
++
++bool recurrent_gate_enabled() {
++    static const bool enabled = [] {
++        const char * flag = getenv("GGML_CUDA_DENSE_N3_RECURRENT_GATE_SHADOW");
++        return flag && strcmp(flag, "1") == 0;
++    }();
++    return enabled;
++}
++
++enum class RecurrentGateMode { off, shadow, stock, replace };
++
++RecurrentGateMode recurrent_gate_mode() {
++    static const auto mode = [] {
++        if (recurrent_gate_enabled()) {
++            return RecurrentGateMode::shadow;
++        }
++        const char * flag = getenv("GGML_CUDA_DENSE_N3_RECURRENT_GATE_REPLACE");
++        if (flag && strcmp(flag, "1") == 0) {
++            return RecurrentGateMode::replace;
++        }
++        return flag && strcmp(flag, "0") == 0 ? RecurrentGateMode::stock : RecurrentGateMode::off;
++    }();
++    return mode;
++}
++
++struct RecurrentGateSite {
++    ggml_tensor * qkv = nullptr;
++    ggml_tensor * gate = nullptr;
++    int qkv_index = -1;
++    int gate_index = -1;
++};
++
++bool recurrent_gate_matrix(const ggml_tensor * node, ggml_backend_buffer_type_t buft, int rows) {
++    if (!node || node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++            !node->src[0] || !node->src[1] || !node->buffer || ggml_backend_buffer_get_type(node->buffer) != buft) {
++        return false;
++    }
++    const auto * w = node->src[0];
++    const auto * x = node->src[1];
++    const auto f32_n3 = [buft](const ggml_tensor * t, int width) {
++        return t->data && t->buffer && ggml_backend_buffer_get_type(t->buffer) == buft &&
++                t->type == GGML_TYPE_F32 && t->ne[0] == width && t->ne[1] == 3 && t->ne[2] == 1 &&
++                t->ne[3] == 1 && ggml_is_contiguous(t) && t->nb[1] == size_t(width) * sizeof(float);
++    };
++    return !node->view_src && node->view_offs == 0 && f32_n3(node, rows) && f32_n3(x, 5120) &&
++            !w->view_src && w->view_offs == 0 && w->data && uintptr_t(w->data) % 32 == 0 &&
++            w->buffer && ggml_backend_buffer_get_type(w->buffer) == buft &&
++            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++            w->type == GGML_TYPE_Q4_0 && w->ne[0] == 5120 && w->ne[1] == rows && w->ne[2] == 1 &&
++            w->ne[3] == 1 && ggml_is_contiguous(w) && w->nb[1] == 2880;
++}
++
++// A zero-offset contiguous reshape preserves all raw gate words.
++bool recurrent_gate_reshape_source(const ggml_tensor * t, const ggml_tensor * gate) {
++    while (t && t->op == GGML_OP_RESHAPE && t->view_offs == 0 && t->data == gate->data &&
++            ggml_is_contiguous(t) && ggml_nbytes(t) == recurrent_gate_bytes) {
++        t = t->src[0];
++    }
++    return t == gate;
++}
++
++bool recurrent_gate_qkv_chain(const ggml_cgraph * graph, const RecurrentGateSite & site, int layer) {
++    char name[GGML_MAX_NAME];
++    snprintf(name, sizeof(name), "linear_attn_qkv_mixed-%d", layer);
++    bool saw_qkv_reshape = false;
++    bool saw_gdn = false;
++    for (int i = site.qkv_index + 1; i < site.gate_index; ++i) {
++        const auto * node = graph->nodes[i];
++        if (strcmp(node->name, name) == 0) {
++            saw_qkv_reshape = node->op == GGML_OP_RESHAPE && node->src[0] == site.qkv &&
++                    node->view_offs == 0 && node->data == site.qkv->data &&
++                    ggml_nbytes(node) == ggml_nbytes(site.qkv);
++        }
++        saw_gdn |= saw_qkv_reshape && node->op == GGML_OP_GATED_DELTA_NET;
++    }
++    return saw_qkv_reshape && saw_gdn;
++}
++
++bool recurrent_gate_consumer(const ggml_cgraph * graph, const RecurrentGateSite & site) {
++    const ggml_tensor * silu = nullptr;
++    for (int i = site.gate_index + 1; i < graph->n_nodes; ++i) {
++        const auto * node = graph->nodes[i];
++        if (node->op == GGML_OP_RESHAPE) {
++            continue;
++        }
++        if (!silu) {
++            if (node->op != GGML_OP_UNARY || ggml_get_unary_op(node) != GGML_UNARY_OP_SILU ||
++                    !recurrent_gate_reshape_source(node->src[0], site.gate)) {
++                return false;
++            }
++            silu = node;
++        } else {
++            if (node->op != GGML_OP_MUL) {
++                return false;
++            }
++            const auto * normalized = node->src[node->src[0] == silu ? 1 : 0];
++            return (node->src[0] == silu || node->src[1] == silu) && normalized && normalized->op == GGML_OP_MUL &&
++                    ((normalized->src[0] && normalized->src[0]->op == GGML_OP_RMS_NORM) ||
++                     (normalized->src[1] && normalized->src[1]->op == GGML_OP_RMS_NORM));
++        }
++    }
++    return false;
++}
++
++ggml_backend_buffer_t recurrent_gate_sites(const ggml_cgraph * graph, ggml_backend_buffer_type_t buft,
++        std::array<RecurrentGateSite, recurrent_layers> & sites) {
++    // Layer number is only a lookup key. Admission also requires the actual
++    // sibling input tensor, the actual SiLU/multiply chain, and the weight owner.
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        auto * node = graph->nodes[i];
++        if (node->op != GGML_OP_MUL_MAT || node->ne[1] != 3 || !node->src[0]) {
++            continue;
++        }
++        const char * name = node->src[0]->name;
++        int layer = -1;
++        const int length = std::strlen(name);
++        if (length < 6 || strncmp(name, "blk.", 4) != 0) {
++            continue;
++        }
++        const auto parsed = std::from_chars(name + 4, name + length, layer);
++        if (parsed.ec != std::errc{} || layer < 0 || layer >= 64 || layer % 4 == 3 ||
++                (parsed.ptr > name + 5 && name[4] == '0')) {
++            continue;
++        }
++        const bool qkv = strcmp(parsed.ptr, ".attn_qkv.weight") == 0;
++        const bool gate = strcmp(parsed.ptr, ".attn_gate.weight") == 0;
++        if (!qkv && !gate) {
++            continue;
++        }
++        auto & site = sites[layer - layer / 4];
++        if (!recurrent_gate_matrix(node, buft, qkv ? 10240 : 6144) || (qkv ? site.qkv : site.gate)) {
++            return nullptr;
++        }
++        if (qkv) {
++            site.qkv = node;
++            site.qkv_index = i;
++        } else {
++            site.gate = node;
++            site.gate_index = i;
++        }
++    }
++
++    ggml_backend_buffer_t owner = nullptr;
++    int previous_gate = -1;
++    for (size_t i = 0; i < sites.size(); ++i) {
++        const auto & site = sites[i];
++        if (!site.qkv || !site.gate || site.qkv_index <= previous_gate || site.gate_index <= site.qkv_index ||
++                site.qkv->src[1] != site.gate->src[1] || !recurrent_gate_qkv_chain(graph, site, recurrent_gate_weights[i].layer) ||
++                !recurrent_gate_consumer(graph, site)) {
++            return nullptr;
++        }
++        if (!owner) {
++            owner = site.qkv->src[0]->buffer;
++        }
++        if (site.qkv->src[0]->buffer != owner || site.gate->src[0]->buffer != owner) {
++            return nullptr;
++        }
++        previous_gate = site.gate_index;
++    }
++    return owner;
++}
++
++bool recurrent_gate_mirror_runway() {
++    DenseN3DeviceScope scope;
++    for (int device = main_gpu; device <= tail_gpu; ++device) {
++        scope.select(device, dense_n3_primary(device));
++        size_t free = 0, total = 0;
++        DENSE_N3_CUDA(cudaMemGetInfo(&free, &total));
++        const size_t required = floor_bytes + recurrent_q8_bytes + recurrent_gate_bytes +
++                (device == tail_gpu ? recurrent_mirror_bytes : 0);
++        if (free < required) {
++            return false;
++        }
++    }
++    return true;
++}
++
++std::mutex recurrent_gate_mutex;
++uint64_t recurrent_gate_evaluation_count = 0; // guarded by recurrent_gate_mutex
++
++class RecurrentGateMirror {
++    struct WeightBinding {
++        const ggml_tensor * gate;
++        const void * gate_address;
++        const ggml_tensor * qkv;
++        const void * qkv_address;
++    };
++    std::array<WeightBinding, recurrent_layers> weights_{};
++    CUcontext main_context_ = nullptr;
++    CUcontext tail_context_ = nullptr;
++    cudaStream_t outbound_ = nullptr;
++    cudaStream_t remote_ = nullptr;
++    cudaStream_t inbound_ = nullptr;
++    cudaEvent_t snapshot_ready_ = nullptr;
++    cudaEvent_t host_q8_ready_ = nullptr;
++    cudaEvent_t host_gate_ready_ = nullptr;
++    cudaEvent_t landing_ready_ = nullptr;
++    cudaEvent_t retired_ = nullptr;
++    bool retirement_recorded_ = false;
++    bool mirror_validated_ = false;
++    unsigned char * snapshot_ = nullptr;
++    unsigned char * host_q8_ = nullptr;
++    unsigned char * host_remote_ = nullptr;
++    unsigned char * host_stock_ = nullptr;
++    unsigned char * host_landing_ = nullptr;
++    unsigned char * remote_weights_ = nullptr;
++    unsigned char * remote_q8_ = nullptr;
++    float * remote_gate_ = nullptr;
++    float * landing_ = nullptr;
++
++public:
++    RecurrentGateMirror(const std::array<RecurrentGateSite, recurrent_layers> & sites, RecurrentGateMode mode) {
++        const int64_t start = ggml_time_us();
++        DenseN3DeviceScope scope;
++        main_context_ = dense_n3_primary(main_gpu);
++        dense_n3_free_memory();
++        DENSE_N3_CUDA(cudaStreamCreateWithFlags(&outbound_, cudaStreamNonBlocking));
++        DENSE_N3_CUDA(cudaStreamCreateWithFlags(&inbound_, cudaStreamNonBlocking));
++        DENSE_N3_CUDA(cudaEventCreateWithFlags(&snapshot_ready_, cudaEventDisableTiming));
++        DENSE_N3_CUDA(cudaEventCreateWithFlags(&host_q8_ready_, cudaEventDisableTiming));
++        DENSE_N3_CUDA(cudaEventCreateWithFlags(&landing_ready_, cudaEventDisableTiming));
++        DENSE_N3_CUDA(cudaMalloc(&snapshot_, recurrent_q8_bytes));
++        DENSE_N3_CUDA(cudaMalloc(&landing_, recurrent_gate_bytes));
++        DENSE_N3_CUDA(cudaHostAlloc(&host_q8_, recurrent_q8_bytes, cudaHostAllocPortable));
++        DENSE_N3_CUDA(cudaHostAlloc(&host_remote_, recurrent_gate_bytes, cudaHostAllocPortable));
++        if (mode == RecurrentGateMode::shadow) {
++            DENSE_N3_CUDA(cudaHostAlloc(&host_stock_, recurrent_gate_bytes, cudaHostAllocPortable));
++            DENSE_N3_CUDA(cudaHostAlloc(&host_landing_, recurrent_gate_bytes, cudaHostAllocPortable));
++        } else {
++            DENSE_N3_CUDA(cudaEventCreateWithFlags(&retired_, cudaEventDisableTiming));
++        }
++
++        tail_context_ = dense_n3_primary(tail_gpu);
++        dense_n3_require(dense_n3_free_memory() >= floor_bytes + recurrent_mirror_bytes +
++                recurrent_q8_bytes + recurrent_gate_bytes, "recurrent mirror runway");
++        DENSE_N3_CUDA(cudaMalloc(&remote_weights_, recurrent_mirror_bytes));
++        DENSE_N3_CUDA(cudaMalloc(&remote_q8_, recurrent_q8_bytes));
++        DENSE_N3_CUDA(cudaMalloc(&remote_gate_, recurrent_gate_bytes));
++        DENSE_N3_CUDA(cudaStreamCreateWithFlags(&remote_, cudaStreamNonBlocking));
++        DENSE_N3_CUDA(cudaEventCreateWithFlags(&host_gate_ready_, cudaEventDisableTiming));
++        dense_n3_free_memory();
++
++        std::unique_ptr<unsigned char[]> source{new unsigned char[recurrent_qkv_weight_bytes]};
++        std::unique_ptr<unsigned char[]> verify{new unsigned char[recurrent_gate_weight_bytes]};
++        for (size_t i = 0; i < recurrent_layers; ++i) {
++            const auto * gate = sites[i].gate->src[0];
++            const auto * qkv = sites[i].qkv->src[0];
++            scope.select(main_gpu, main_context_);
++            const auto check_weight = [&](const ggml_tensor * weight, size_t bytes, const char * expected) {
++                if (ggml_nbytes(weight) != bytes || !dense_n3_pointer(weight->data, main_gpu, main_context_)) {
++                    return false;
++                }
++                DENSE_N3_CUDA(cudaMemcpy(source.get(), weight->data, bytes, cudaMemcpyDeviceToHost));
++                unsigned char hash[32];
++                char text[65];
++                if (mode != RecurrentGateMode::replace || !dense_recurrent_gate_sha256_try(hash, source.get(), bytes)) {
++                    sha256_hash(hash, source.get(), bytes);
++                }
++                dense_n3_hex(hash, sizeof(hash), text);
++                return strcmp(text, expected) == 0;
++            };
++            if (!check_weight(qkv, recurrent_qkv_weight_bytes, recurrent_gate_weights[i].qkv_sha) ||
++                    !check_weight(gate, recurrent_gate_weight_bytes, recurrent_gate_weights[i].gate_sha)) {
++                dense_n3_require(mode != RecurrentGateMode::shadow, "recurrent model weight identity");
++                return;
++            }
++            scope.select(tail_gpu, tail_context_);
++            auto * mirror = remote_weights_ + i * recurrent_gate_weight_bytes;
++            DENSE_N3_CUDA(cudaMemcpy(mirror, source.get(), recurrent_gate_weight_bytes, cudaMemcpyHostToDevice));
++            DENSE_N3_CUDA(cudaMemcpy(verify.get(), mirror, recurrent_gate_weight_bytes, cudaMemcpyDeviceToHost));
++            if (memcmp(source.get(), verify.get(), recurrent_gate_weight_bytes) != 0) {
++                dense_n3_require(mode != RecurrentGateMode::shadow, "recurrent gate mirror readback");
++                return;
++            }
++            weights_[i] = {gate, gate->data, qkv, qkv->data};
++        }
++        mirror_validated_ = true;
++        GGML_LOG_INFO("dense_recurrent_gate_%s mirror_layers=%zu mirror_bytes=%zu setup_us=%" PRId64 "\n",
++                mode == RecurrentGateMode::shadow ? "shadow" : "replace",
++                recurrent_layers, recurrent_mirror_bytes, ggml_time_us() - start);
++    }
++
++    ~RecurrentGateMirror() {
++        DenseN3DeviceScope scope;
++        if (retirement_recorded_) {
++            scope.select(main_gpu, main_context_);
++            DENSE_N3_CUDA(cudaEventSynchronize(retired_));
++        }
++        scope.select(tail_gpu, tail_context_);
++        DENSE_N3_CUDA(cudaStreamDestroy(remote_));
++        DENSE_N3_CUDA(cudaEventDestroy(host_gate_ready_));
++        DENSE_N3_CUDA(cudaFree(remote_gate_));
++        DENSE_N3_CUDA(cudaFree(remote_q8_));
++        DENSE_N3_CUDA(cudaFree(remote_weights_));
++        scope.select(main_gpu, main_context_);
++        DENSE_N3_CUDA(cudaStreamDestroy(inbound_));
++        DENSE_N3_CUDA(cudaStreamDestroy(outbound_));
++        DENSE_N3_CUDA(cudaEventDestroy(landing_ready_));
++        DENSE_N3_CUDA(cudaEventDestroy(host_q8_ready_));
++        DENSE_N3_CUDA(cudaEventDestroy(snapshot_ready_));
++        DENSE_N3_CUDA(cudaFree(landing_));
++        DENSE_N3_CUDA(cudaFree(snapshot_));
++        if (retired_) {
++            DENSE_N3_CUDA(cudaEventDestroy(retired_));
++        } else {
++            DENSE_N3_CUDA(cudaFreeHost(host_landing_));
++            DENSE_N3_CUDA(cudaFreeHost(host_stock_));
++        }
++        DENSE_N3_CUDA(cudaFreeHost(host_remote_));
++        DENSE_N3_CUDA(cudaFreeHost(host_q8_));
++    }
++
++    bool validated() const { return mirror_validated_; }
++
++    bool fork(const RecurrentGateSite & site, size_t index, const void * q8, cudaStream_t stream) {
++        const auto & binding = weights_[index];
++        if (!mirror_validated_ || site.qkv->src[0] != binding.qkv || binding.qkv->data != binding.qkv_address ||
++                site.gate->src[0] != binding.gate || binding.gate->data != binding.gate_address ||
++                !dense_n3_stream(stream, main_context_)) {
++            return false;
++        }
++        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
++        DENSE_N3_CUDA(cudaStreamIsCapturing(stream, &capture));
++        if (capture != cudaStreamCaptureStatusNone) {
++            return false;
++        }
++        DenseN3DeviceScope scope;
++        if (retirement_recorded_) {
++            // Serialize this slot across backend evaluations, even on a different compute stream.
++            DENSE_N3_CUDA(cudaStreamWaitEvent(stream, retired_, 0));
++        }
++
++        // Only this compute-stream copy reads cache/pool storage. Later writers
++        // on this stream cannot start until it finishes. All PCIe reads use its snapshot.
++        DENSE_N3_CUDA(cudaMemcpyAsync(snapshot_, q8, recurrent_q8_bytes, cudaMemcpyDeviceToDevice, stream));
++        DENSE_N3_CUDA(cudaEventRecord(snapshot_ready_, stream));
++        DENSE_N3_CUDA(cudaStreamWaitEvent(outbound_, snapshot_ready_, 0));
++        DENSE_N3_CUDA(cudaMemcpyAsync(host_q8_, snapshot_, recurrent_q8_bytes, cudaMemcpyDeviceToHost, outbound_));
++        DENSE_N3_CUDA(cudaEventRecord(host_q8_ready_, outbound_));
++
++        scope.select(tail_gpu, tail_context_);
++        DENSE_N3_CUDA(cudaStreamWaitEvent(remote_, host_q8_ready_, 0));
++        DENSE_N3_CUDA(cudaMemcpyAsync(remote_q8_, host_q8_, recurrent_q8_bytes, cudaMemcpyHostToDevice, remote_));
++        DENSE_N3_CUDA(dense_recurrent_gate_970_launch(
++                remote_weights_ + index * recurrent_gate_weight_bytes, remote_q8_, remote_gate_, remote_));
++        DENSE_N3_CUDA(cudaMemcpyAsync(host_remote_, remote_gate_, recurrent_gate_bytes, cudaMemcpyDeviceToHost, remote_));
++        DENSE_N3_CUDA(cudaEventRecord(host_gate_ready_, remote_));
++
++        scope.select(main_gpu, main_context_);
++        DENSE_N3_CUDA(cudaStreamWaitEvent(inbound_, host_gate_ready_, 0));
++        DENSE_N3_CUDA(cudaMemcpyAsync(landing_, host_remote_, recurrent_gate_bytes, cudaMemcpyHostToDevice, inbound_));
++        DENSE_N3_CUDA(cudaEventRecord(landing_ready_, inbound_));
++        return true;
++    }
++
++    void retire(cudaStream_t stream, float * destination) {
++        // With no destination, retire an abandoned fork using only private storage.
++        DENSE_N3_CUDA(cudaStreamWaitEvent(stream, landing_ready_, 0));
++        if (destination) {
++            DENSE_N3_CUDA(cudaMemcpyAsync(destination, landing_, recurrent_gate_bytes, cudaMemcpyDeviceToDevice, stream));
++        }
++        DENSE_N3_CUDA(cudaEventRecord(retired_, stream));
++        retirement_recorded_ = true;
++    }
++
++    void join(const float * stock, cudaStream_t stream) {
++        // Caller just launched stock gate. After this compare its original
++        // consumer runs against the original graph allocation as before.
++        DENSE_N3_CUDA(cudaMemcpyAsync(host_stock_, stock, recurrent_gate_bytes, cudaMemcpyDeviceToHost, stream));
++        DENSE_N3_CUDA(cudaStreamWaitEvent(stream, landing_ready_, 0));
++        DENSE_N3_CUDA(cudaMemcpyAsync(host_landing_, landing_, recurrent_gate_bytes, cudaMemcpyDeviceToHost, stream));
++        DENSE_N3_CUDA(cudaStreamSynchronize(stream));
++        dense_n3_require(memcmp(host_stock_, host_landing_, recurrent_gate_bytes) == 0, "recurrent gate raw-word mismatch");
++    }
++};
++
++struct RecurrentGateFlight {
++    uint64_t evaluation = 0;
++    size_t index = 0;
++    const ggml_tensor * gate = nullptr;
++    const void * activation = nullptr;
++    const void * destination = nullptr;
++    ggml_backend_buffer_t owner = nullptr;
++    cudaStream_t stream = nullptr;
++
++    bool matches(uint64_t current_evaluation, size_t current_index, const ggml_tensor * current_gate,
++            const void * current_activation, const void * current_destination, cudaStream_t current_stream) const {
++        return stream && evaluation == current_evaluation && index == current_index && gate == current_gate &&
++                activation == current_activation && destination == current_destination &&
++                owner == current_gate->buffer && stream == current_stream;
++    }
++};
++
++struct RecurrentGateEvaluation;
++thread_local RecurrentGateEvaluation * recurrent_gate_current = nullptr;
++
++struct RecurrentGateEvaluation {
++    std::array<RecurrentGateSite, recurrent_layers> sites{};
++    std::unique_lock<std::mutex> guard{recurrent_gate_mutex, std::defer_lock};
++    RecurrentGateMirror * mirror = nullptr;
++    RecurrentGateMode mode = RecurrentGateMode::off;
++    RecurrentGateFlight flight{};
++    size_t seen = 0;
++    size_t published = 0;
++    const ggml_backend_cuda_context * backend = nullptr;
++    cudaStream_t stream = nullptr;
++    const void * input_address = nullptr;
++    size_t index = 0;
++    uint64_t id = 0;
++    bool pending = false;
++
++    void discard() {
++        if (flight.stream) {
++            mirror->retire(flight.stream, nullptr);
++            flight = {};
++        }
++    }
++
++    bool select(const ggml_tensor * node, bool qkv) {
++        for (size_t i = index; i < recurrent_layers; ++i) {
++            if (node == (qkv ? sites[i].qkv : sites[i].gate)) {
++                if (i != index) {
++                    discard();
++                    index = i;
++                }
++                return true;
++            }
++        }
++        return false;
++    }
++
++    void finish() {
++        if (mode == RecurrentGateMode::shadow && mirror) {
++            dense_n3_require(index == recurrent_layers && !pending, "missing recurrent gate shadow dispatch");
++            GGML_LOG_INFO("dense_recurrent_gate_shadow evaluation=%" PRIu64 " eligible=%zu joined=%zu words_per_join=%zu fallback=0\n",
++                    id, recurrent_layers, index, recurrent_gate_words);
++        } else if (backend) {
++            discard();
++            const bool replace = mode == RecurrentGateMode::replace;
++            GGML_LOG_INFO("dense_recurrent_gate_%s evaluation=%" PRIu64 " planned=%zu eligible=%zu stock=%zu "
++                    "published=%zu bytes=%zu fallback=%zu\n",
++                    replace ? "replace" : "stock", id, recurrent_layers, seen, seen - published,
++                    published, published * recurrent_gate_bytes, recurrent_layers - (replace ? published : seen));
++        }
++    }
++
++    ~RecurrentGateEvaluation() {
++        if (backend) {
++            recurrent_gate_current = nullptr;
++        }
++    }
++};
++
++} // namespace
+--- /dev/null
++++ b/dense-recurrent-gate-sha-ni.c
+@@ -0,0 +1,113 @@
++#include "dense-recurrent-gate-sha-ni.h"
++
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++#include <cpuid.h>
++#include <immintrin.h>
++#include <stdint.h>
++#include <string.h>
++
++// The baseline dispatcher uses CPUID directly and does not add a compiler CPU
++// model initializer to the shared object. SSE2 is in the x86-64 baseline.
++static bool sha_ni_supported(void) {
++    unsigned eax, ebx, ecx, edx;
++    if (__get_cpuid_max(0, NULL) < 7) {
++        return false;
++    }
++    __cpuid(1, eax, ebx, ecx, edx);
++    if (!(ecx & bit_SSSE3)) {
++        return false;
++    }
++    __cpuid_count(7, 0, eax, ebx, ecx, edx);
++    return (ebx & bit_SHA) != 0;
++}
++
++// FIPS 180-4 section 4.2.2 round constants, in round order.
++static const uint32_t round_constants[64] = {
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++};
++
++static __attribute__((target("sha,ssse3"), always_inline)) inline
++void sha_ni_blocks(__m128i * abef, __m128i * cdgh, const unsigned char * data, size_t blocks) {
++    const __m128i big_endian_words = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++    for (size_t block = 0; block < blocks; ++block, data += 64) {
++        const __m128i initial_abef = *abef;
++        const __m128i initial_cdgh = *cdgh;
++        __m128i words[4];
++        for (size_t group = 0; group < 4; ++group) {
++            words[group] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i_u *)(data + 16 * group)),
++                                           big_endian_words);
++        }
++
++        // SHA256MSG1/MSG2 update the four-word schedule ring. Two SHA256RNDS2
++        // instructions consume each group. All arithmetic is integer modulo
++        // 2^32, with only SHA, SSSE3 and baseline x86-64 instructions.
++        #pragma GCC unroll 16
++        for (size_t group = 0; group < 16; ++group) {
++            const size_t slot = group % 4;
++            if (group >= 4) {
++                const __m128i previous = words[(slot + 3) % 4];
++                const __m128i w_minus_7 = _mm_alignr_epi8(previous, words[(slot + 2) % 4], 4);
++                const __m128i partial = _mm_sha256msg1_epu32(words[slot], words[(slot + 1) % 4]);
++                words[slot] = _mm_sha256msg2_epu32(_mm_add_epi32(partial, w_minus_7), previous);
++            }
++            const __m128i k = _mm_loadu_si128((const __m128i_u *)(round_constants + 4 * group));
++            const __m128i rounds = _mm_add_epi32(words[slot], k);
++            *cdgh = _mm_sha256rnds2_epu32(*cdgh, *abef, rounds);
++            *abef = _mm_sha256rnds2_epu32(*abef, *cdgh, _mm_shuffle_epi32(rounds, 0x0e));
++        }
++        *abef = _mm_add_epi32(*abef, initial_abef);
++        *cdgh = _mm_add_epi32(*cdgh, initial_cdgh);
++    }
++}
++
++static __attribute__((target("sha,ssse3"), noinline))
++void sha_ni_hash(unsigned char hash[32], const unsigned char * data, size_t bytes) {
++    // SHA256RNDS2 requires F,E,B,A and H,G,D,C in low-to-high lanes.
++    static const uint32_t initial_abef[4] = {0x9b05688c, 0x510e527f, 0xbb67ae85, 0x6a09e667};
++    static const uint32_t initial_cdgh[4] = {0x5be0cd19, 0x1f83d9ab, 0xa54ff53a, 0x3c6ef372};
++    __m128i abef = _mm_loadu_si128((const __m128i_u *) initial_abef);
++    __m128i cdgh = _mm_loadu_si128((const __m128i_u *) initial_cdgh);
++    sha_ni_blocks(&abef, &cdgh, data, bytes / 64);
++
++    unsigned char tail[128] = {0};
++    const size_t remaining = bytes % 64;
++    const size_t tail_bytes = remaining < 56 ? 64 : 128;
++    if (remaining) {
++        memcpy(tail, data + bytes - remaining, remaining);
++    }
++    tail[remaining] = 0x80;
++    const uint64_t bit_count = (uint64_t) bytes * 8;
++    for (size_t i = 0; i < 8; ++i) {
++        tail[tail_bytes - 1 - i] = (unsigned char) (bit_count >> (8 * i));
++    }
++    sha_ni_blocks(&abef, &cdgh, tail, tail_bytes / 64);
++
++    // Reassemble A through H and serialize each word in big-endian order.
++    const __m128i big_endian_words = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++    const __m128i abcd = _mm_shuffle_epi32(_mm_unpackhi_epi64(abef, cdgh), 0xb1);
++    const __m128i efgh = _mm_shuffle_epi32(_mm_unpacklo_epi64(abef, cdgh), 0xb1);
++    _mm_storeu_si128((__m128i_u *) hash, _mm_shuffle_epi8(abcd, big_endian_words));
++    _mm_storeu_si128((__m128i_u *) (hash + 16), _mm_shuffle_epi8(efgh, big_endian_words));
++}
++#endif
++
++bool dense_recurrent_gate_sha256_try(unsigned char hash[32], const void * data, size_t bytes) {
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++    if ((bytes == 10240u * 2880u || bytes == 6144u * 2880u) && sha_ni_supported()) {
++        sha_ni_hash(hash, data, bytes);
++        return true;
++    }
++#else
++    (void) hash;
++    (void) data;
++    (void) bytes;
++#endif
++    return false;
++}
+--- /dev/null
++++ b/dense-recurrent-gate-sha-ni.h
+@@ -0,0 +1,20 @@
++#ifndef DENSE_RECURRENT_GATE_SHA_NI_H
++#define DENSE_RECURRENT_GATE_SHA_NI_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Compute the digest only for the two fixed recurrent mirror weights on a
++// supported CPU. On false, the caller must use the existing scalar SHA-256.
++__attribute__((visibility("hidden")))
++bool dense_recurrent_gate_sha256_try(unsigned char hash[32], const void * data, size_t bytes);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+--- a/fattn-gemm.cu
++++ b/fattn-gemm.cu
+@@ -193,6 +193,10 @@
+     return o;
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "dense-fa-3plus1-shadow.cuh"
++#endif
++
+ void ggml_cuda_fa_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * Q = dst->src[0];
+     const ggml_tensor * K = dst->src[1];
+@@ -251,6 +255,46 @@
+ #endif
+         const char * Kb = (const char *) Kh + s3*kb[3];
+         const char * Vb = (const char *) Vh + s3*vb[3];
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        if (s3 == 0) dense_fa_3plus1::witness_heldout_shape(dst, kb, vb, scale, s16, KC, use_mask_zero);
++        auto mode = dense_fa_3plus1::selected_mode(Q, K);
++        if (dense_fa_3plus1::heldout_width(nk) && dense_fa_3plus1::heldout_layer(dst) < 0) {
++            mode = dense_fa_3plus1::Mode::off;
++        }
++        const auto try_split = [&](dense_fa_3plus1::Mode selected) {
++            const auto groups = [&](const char * keys, const char * values, const half * packed, const half * mask_values,
++                    float * scores, half * probabilities, float2 * state, float * output, cudaStream_t group_stream,
++                    cublasHandle_t blas, int first_group, int end_group) {
++                for (int g = first_group; g < end_group; ++g) {
++                    const int h0 = g*G;
++                    for (int c0 = 0, ci = 0; c0 < nk; c0 += KC, ++ci) {
++                        const int kc = std::min(KC, nk - c0);
++                        CUBLAS_CHECK(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, kc, nq, FAG_D, &scale,
++                            keys + g*kb[2] + (size_t) c0*kb[1], CUDA_R_16F, kb[1]/2, 0,
++                            packed + (size_t) h0*FAG_D, CUDA_R_16F, H*FAG_D, FAG_D, &zero,
++                            s16 ? (void *) S16.get() : (void *) scores, s16 ? CUDA_R_16F : CUDA_R_32F, KC, (long long) nq*KC, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
++                        if (s16) fag_smax<half><<<dim3(nq, G), 256, 0, group_stream>>>(S16.get(), probabilities, mask_values, mrow, output, state, nq, H, h0, KC, kc, c0, ci == 0);
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++                        else if (use_mask_zero) {
++                            fag_smax_mask_zero<<<dim3(nq, G), 256, 0, group_stream>>>(scores, probabilities, mask_values, mrow, output, state,
++                                nq, H, h0, KC, kc, c0, ci == 0, mask_flags.get() + size_t(ci) * nq);
++                        }
++#endif
++                        else fag_smax<float><<<dim3(nq, G), 256, 0, group_stream>>>(scores, probabilities, mask_values, mrow, output, state, nq, H, h0, KC, kc, c0, ci == 0);
++                        const float beta = ci == 0 ? 0.0f : 1.0f;
++                        CUBLAS_CHECK(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, FAG_D, nq, kc, &one,
++                            values + g*vb[2] + (size_t) c0*vb[1], CUDA_R_16F, vb[1]/2, 0,
++                            probabilities, CUDA_R_16F, KC, (long long) nq*KC, &beta,
++                            output + (size_t) h0*FAG_D, CUDA_R_32F, H*FAG_D, FAG_D, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
++                    }
++                    fag_norm<<<dim3(nq, G), FAG_D, 0, group_stream>>>(output, state, nq, H, h0);
++                }
++            };
++            return dense_fa_3plus1::run(ctx, dst, st, hb, Qh, Kb, Vb, mk, S, P, ml,
++                kb, vb, scale, s16, KC, use_mask_zero, groups, selected);
++        };
++        if (mode == dense_fa_3plus1::Mode::replace && try_split(mode)) continue;
++#endif
+         for (int g = 0; g < HK; ++g) {
+             const int h0 = g*G;
+             for (int c0 = 0, ci = 0; c0 < nk; c0 += KC, ++ci) {
+@@ -275,6 +319,9 @@
+             }
+             fag_norm<<<dim3(nq, G), FAG_D, 0, st>>>(O, ml.get(), nq, H, h0);
+         }
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        if (mode == dense_fa_3plus1::Mode::shadow) try_split(mode);
++#endif
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+--- a/ggml-cuda.cu
++++ b/ggml-cuda.cu
+@@ -74,6 +74,7 @@
+ #include "ggml-cuda/lightning-indexer.cuh"
+ #include "ggml.h"
+ 
++#include <optional>
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -83,11 +84,13 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cfloat>
++#include <cstring>
+ #include <initializer_list>
+ #include <limits>
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -225,6 +228,7 @@
+ #include "/src/vendor/hash/sha256/sha256.h"
+ }
+ #include "dense-n3-970.inc"
++#include "dense-recurrent-gate-970.inc"
+ 
+ static ggml_cuda_device_info ggml_cuda_init() {
+     ggml_cuda_device_info info = {};
+@@ -710,9 +714,32 @@
+ static std::condition_variable ggml_cuda_lock_cv;
+ static std::atomic<int> ggml_cuda_lock_counter;
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++namespace dense_fa_3plus1 {
++__attribute__((visibility("hidden"))) bool enter_without_capture();
++__attribute__((visibility("hidden"))) void leave_without_capture();
++
++bool enter_without_capture() {
++    ggml_cuda_lock.lock();
++    if (ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0) return true;
++    ggml_cuda_lock.unlock();
++    return false;
++}
++
++void leave_without_capture() {
++    ggml_cuda_lock.unlock();
++}
++
++__attribute__((visibility("hidden"))) void close(ggml_backend_cuda_context *);
++} // namespace dense_fa_3plus1
++#endif
++
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    dense_fa_3plus1::close(this);
++#endif
+ 
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+@@ -744,6 +771,8 @@
+     std::string name;
+ 
+     std::unique_ptr<DenseN3Mirror> dense_n3_mirror;
++    std::unique_ptr<RecurrentGateMirror> recurrent_gate_mirror;
++    bool recurrent_gate_declined = false;
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+         device(device), dev_ptr(dev_ptr),
+@@ -751,6 +780,11 @@
+     }
+ 
+     ~ggml_backend_cuda_buffer_context() {
++        if (recurrent_gate_mirror) {
++            const std::lock_guard<std::mutex> shadow_guard(recurrent_gate_mutex);
++            const std::lock_guard<std::mutex> weight_guard(dense_n3_mutex);
++            recurrent_gate_mirror.reset();
++        }
+         if (dense_n3_mirror) {
+             const std::lock_guard<std::mutex> guard(dense_n3_mutex);
+             dense_n3_active = nullptr;
+@@ -896,6 +930,7 @@
+     int index = -1;
+     if (dense_n3_arm() == 1) {
+         guard.lock();
++        dense_n3_require(!ctx->recurrent_gate_mirror, "mutation of recurrent shadow weight owner");
+         dense_n3_guard_sync_range(ctx->dense_n3_mirror.get(), tensor, offset, size);
+         if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+             index = dense_n3_tensor_index(tensor);
+@@ -2328,6 +2363,8 @@
+             ggml_is_contiguous(tensor) && (reinterpret_cast<uintptr_t>(tensor->data) & 15) == 0;
+ }
+ 
++#include "dense-n1024-paired-dispatch.inc"
++
+ static void dense_prefill_submit(DenseN3Mirror & state, int index, const block_q4_0 * weights,
+         const float * input, float * output, float * expanded, cublasHandle_t main_blas, cudaStream_t caller) {
+     auto & scratch = *state.prefill;
+@@ -2350,7 +2387,7 @@
+     DENSE_N3_CUDA(cudaStreamWaitEvent(scratch.gtx_copy, scratch.host_x_ready, 0));
+     DENSE_N3_CUDA(cudaMemcpyAsync(scratch.x, scratch.host_x, prefill_x_bytes, cudaMemcpyHostToDevice, scratch.gtx_copy));
+     DENSE_N3_CUDA(cudaEventRecord(scratch.x_ready, scratch.gtx_copy));
+-    const auto * local_q4 = reinterpret_cast<const block_q4_0 *>(state.slab + static_cast<size_t>(index) * tail_bytes);
++    const auto * local_q4 = reinterpret_cast<const block_q4_0 *>(state.incumbent_tail(index));
+     k_dequant_q4_0_T2<<<dim3(prefill_tail / 128, prefill_k / 256), block, 0, state.tail_work>>>(
+             local_q4, scratch.expanded, prefill_k, prefill_tail, prefill_tail);
+     DENSE_N3_CUDA(cudaGetLastError());
+@@ -2441,10 +2478,22 @@
+         return DensePrefillPath::context;
+     }
+ 
+-    // Every failure once submission starts rejects the process. Stock may not overwrite a partial output.
++    // Submit the early pair only after all incumbent path checks passed. Its private
++    // destinations are compared against the normal join, which remains authoritative.
++    const bool paired = dense_paired_enabled();
++    const size_t p = paired ? dense_paired_before_join(*state, result, index, ctx, expanded, blas, caller) : 0;
++    if (p != paired_declined && dense_paired_mode() == DensePairedMode::replace) {
++        dense_paired_publish(*state, p, result, caller);
++        return DensePrefillPath::published;
++    }
+     dense_prefill_submit(*state, index, static_cast<const block_q4_0 *>(weight->data),
+             static_cast<const float *>(activation->data), static_cast<float *>(result->data),
+             expanded, blas, caller);
++    if (paired && p == paired_declined) {
++        dense_paired_graph->dispatched = true;
++    } else if (paired) {
++        dense_paired_after_join(*state, p, result, caller);
++    }
+     return DensePrefillPath::joined;
+ }
+ 
+@@ -2586,7 +2635,15 @@
+                     const std::lock_guard<std::mutex> guard(dense_n3_mutex);
+                     const auto path = dense_prefill_route(src0, src1, dst, index, cc, nn_algo, split,
+                             ctx, cublas_h, main_stream, wt.get());
++                    if (path == DensePrefillPath::published) {
++                        return;
++                    }
+                     dense_prefill_count(main_stream, index, path);
++                    if (dense_paired_enabled() && path != DensePrefillPath::joined) {
++                        dense_n3_require(dense_paired_graph, "paired4096 selected NN invocation outside graph");
++                        dense_paired_decline(*dense_paired_graph, nullptr, "incumbent NN route guard refused join");
++                        dense_paired_graph->dispatched = true;
++                    }
+                     if (path == DensePrefillPath::joined) {
+                         return;
+                     }
+@@ -6171,6 +6228,111 @@
+     return 0;
+ }
+ 
++static void recurrent_gate_prepare(RecurrentGateEvaluation & eval, ggml_backend_cuda_context & ctx,
++        const ggml_cgraph * graph, RecurrentGateMode mode) {
++    auto owner = recurrent_gate_sites(graph, ggml_backend_cuda_buffer_type(ctx.device), eval.sites);
++    if (!owner || !ggml_backend_buffer_is_cuda(owner)) {
++        return;
++    }
++    eval.guard.lock();
++    const std::lock_guard<std::mutex> weight_guard(dense_n3_mutex);
++    auto * buffer_ctx = static_cast<ggml_backend_cuda_buffer_context *>(owner->context);
++    if (!buffer_ctx->dense_n3_mirror || buffer_ctx->dense_n3_mirror.get() != dense_n3_active ||
++            buffer_ctx->dense_n3_mirror->uploaded != 2 * layers) {
++        return;
++    }
++    if (recurrent_gate_current || ctx.curr_stream_no != 0 || buffer_ctx->device != main_gpu) {
++        dense_n3_require(mode != RecurrentGateMode::shadow, "recurrent evaluation scope");
++        return;
++    }
++    eval.mode = mode;
++    eval.backend = &ctx;
++    eval.stream = ctx.stream();
++    if (mode != RecurrentGateMode::stock && !buffer_ctx->recurrent_gate_mirror && !buffer_ctx->recurrent_gate_declined) {
++        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
++        DENSE_N3_CUDA(cudaStreamIsCapturing(eval.stream, &capture));
++        if (mode == RecurrentGateMode::shadow) {
++            dense_n3_require(capture == cudaStreamCaptureStatusNone, "recurrent shadow setup capture");
++            buffer_ctx->recurrent_gate_mirror = std::make_unique<RecurrentGateMirror>(eval.sites, mode);
++        } else if (capture == cudaStreamCaptureStatusNone) {
++            if (recurrent_gate_mirror_runway()) {
++                buffer_ctx->recurrent_gate_mirror = std::make_unique<RecurrentGateMirror>(eval.sites, mode);
++            }
++            if (!buffer_ctx->recurrent_gate_mirror || !buffer_ctx->recurrent_gate_mirror->validated()) {
++                buffer_ctx->recurrent_gate_mirror.reset();
++                buffer_ctx->recurrent_gate_declined = true;
++            }
++        }
++    }
++    if (mode != RecurrentGateMode::stock && buffer_ctx->recurrent_gate_mirror) {
++        eval.mirror = buffer_ctx->recurrent_gate_mirror.get();
++    }
++    eval.id = ++recurrent_gate_evaluation_count;
++    recurrent_gate_current = &eval;
++}
++
++void dense_recurrent_gate_970_dispatch(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
++        const ggml_tensor * input, const void * q8, size_t q8_bytes, const float * out, bool is_qkv,
++        cudaStream_t stream) {
++    auto * eval = recurrent_gate_current;
++    if (!eval || eval->backend != &ctx || eval->index == recurrent_layers) {
++        return;
++    }
++    if (eval->mode != RecurrentGateMode::shadow) {
++        if (eval->mode != RecurrentGateMode::replace || !eval->mirror || !is_qkv || !eval->select(dst, true)) {
++            return;
++        }
++        eval->discard();
++        const auto & site = eval->sites[eval->index];
++        if (stream == eval->stream && ctx.curr_stream_no == 0 && input == dst->src[1] && input->data &&
++                dst->data == out && q8 && q8_bytes == recurrent_q8_bytes &&
++                eval->mirror->fork(site, eval->index, q8, stream)) {
++            eval->flight = {eval->id, eval->index, site.gate, input->data, site.gate->data, site.gate->buffer, stream};
++        }
++        return;
++    }
++    const auto & site = eval->sites[eval->index];
++    if (dst != (is_qkv ? site.qkv : site.gate)) {
++        return;
++    }
++    dense_n3_require(eval->pending != is_qkv && stream == eval->stream && ctx.curr_stream_no == 0 &&
++            input == dst->src[1] && input->data && dst->data == out && q8 && q8_bytes == recurrent_q8_bytes,
++            "recurrent gate evaluation identity or order");
++    if (is_qkv) {
++        eval->input_address = input->data;
++        dense_n3_require(eval->mirror->fork(site, eval->index, q8, stream), "recurrent shadow fork declined");
++        eval->pending = true;
++    } else {
++        dense_n3_require(input->data == eval->input_address, "recurrent gate activation rebinding");
++        eval->mirror->join(out, stream);
++        eval->pending = false;
++        ++eval->index;
++    }
++}
++
++bool dense_recurrent_gate_970_publish(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
++        const ggml_tensor * input, float * out, cudaStream_t stream) {
++    auto * eval = recurrent_gate_current;
++    if (!eval || eval->backend != &ctx || eval->mode == RecurrentGateMode::shadow || !eval->select(dst, false)) {
++        return false;
++    }
++
++    ++eval->seen;
++    const bool publish = eval->mode == RecurrentGateMode::replace && eval->mirror &&
++            stream == eval->stream && ctx.curr_stream_no == 0 && input == dst->src[1] && input->data &&
++            out && dst->data == out && ggml_nbytes(dst) == recurrent_gate_bytes &&
++            eval->flight.matches(eval->id, eval->index, dst, input->data, out, stream);
++    if (publish) {
++        eval->mirror->retire(stream, out);
++        eval->flight = {};
++        ++eval->published;
++    } else {
++        eval->discard();
++    }
++    ++eval->index;
++    return publish;
++}
++
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+     bool graph_evaluated_or_captured = false;
+ 
+@@ -6272,7 +6434,15 @@
+             cuda_ctx->q8r_valid = false; // q8_1 reuse never spans graph evaluations
+             const bool indexed_gdn = !use_cuda_graph && stream_ctx.concurrent_events.empty() &&
+                 ggml_cuda_gdn_indexed_solo_enabled(*cuda_ctx);
++            std::optional<RecurrentGateEvaluation> gate_shadow;
++            const auto gate_mode = recurrent_gate_mode();
++            if (gate_mode != RecurrentGateMode::off && indexed_gdn && cuda_ctx->device == main_gpu && dense_n3_arm() == 1) {
++                recurrent_gate_prepare(gate_shadow.emplace(), *cuda_ctx, cgraph, gate_mode);
++            }
+             ggml_cuda_gdn_indexed_match pending;
++            const bool paired = dense_paired_enabled();
++            DensePairedGraph pair_ticket{cuda_ctx, cgraph, 0};
++            std::optional<std::lock_guard<std::mutex>> pair_lock;
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+                 if (is_concurrent_event_active) {
+@@ -6307,6 +6477,12 @@
+ 
+                 prev_i = i;
+ 
++                if (pair_ticket.first_published) {
++                    dense_n3_require(node == pair_ticket.second && i == pair_ticket.first_position + 1 &&
++                            dense_paired_node_index(node) >= 0 && (node->flags & GGML_TENSOR_FLAG_COMPUTE) &&
++                            !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0,
++                            "paired4096 partially published graph ticket became stale");
++                }
+                 if (ggml_cuda_is_view_or_noop(node)) {
+                     continue;
+                 }
+@@ -6315,6 +6491,15 @@
+                     continue;
+                 }
+ 
++                const bool pair_node = paired && dense_paired_node_index(node) >= 0;
++                if (pair_node) {
++                    dense_n3_require(!use_cuda_graph && !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0 &&
++                            stream_ctx.concurrent_events.find(node) == stream_ctx.concurrent_events.end(),
++                            "paired4096 selected node is outside a direct same-stream graph region");
++                    if (!pair_lock) {
++                        pair_lock.emplace(dense_paired_graph_mutex);
++                    }
++                }
+                 cuda_ctx->q8r_invalidate_if_overlaps(node);
+                 int nodes_to_skip = 0;
+                 if (i == pending.gdn_index) {
+@@ -6344,6 +6529,12 @@
+                 }
+ 
+                 if (nodes_to_skip != 0) {
++                    if (paired) {
++                        for (int j = 0; j <= nodes_to_skip; ++j) {
++                            dense_n3_require(dense_paired_node_index(cgraph->nodes[i + j]) < 0,
++                                    "paired4096 eligible projection was skipped by fusion");
++                        }
++                    }
+                     for (int j = 1; j <= nodes_to_skip; ++j) {
+                         cuda_ctx->q8r_invalidate_if_overlaps(cgraph->nodes[i + j]);
+                     }
+@@ -6377,7 +6568,23 @@
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
++                if (pair_node) {
++                    dense_n3_require(!dense_paired_graph, "paired4096 recursive graph dispatch");
++                    if (pair_ticket.epoch == 0) {
++                        pair_ticket.epoch = 1 + dense_paired_epoch.fetch_add(1, std::memory_order_relaxed);
++                    }
++                    pair_ticket.position = i;
++                    pair_ticket.dispatched = false;
++                    dense_paired_graph = &pair_ticket;
++                }
+                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                if (pair_node) {
++                    dense_paired_graph = nullptr;
++                    dense_n3_require(ok && pair_ticket.dispatched, "paired4096 selected graph node bypassed native join");
++                    if (!pair_ticket.second) {
++                        pair_lock.reset();
++                    }
++                }
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+@@ -6386,6 +6593,20 @@
+                 if (!is_concurrent_event_active) {
+                     try_launch_concurrent_event(node);
+                }
++            }
++            if (pair_ticket.epoch) {
++                dense_n3_require(!pair_ticket.second && !pair_ticket.private_ready && !pair_ticket.first_published &&
++                        pair_ticket.joins == 2 * pair_ticket.pairs, "paired4096 unfinished graph epoch");
++                if (dense_paired_mode() == DensePairedMode::replace) {
++                    GGML_LOG_INFO("dense_n1024_paired4096 epoch=%" PRIu64 " complete pairs=%u publishes=%u declined=%u\n",
++                            pair_ticket.epoch, pair_ticket.pairs, pair_ticket.joins, pair_ticket.declined);
++                } else {
++                    GGML_LOG_INFO("dense_n1024_paired4096 epoch=%" PRIu64 " complete pairs=%u joins=%u\n",
++                            pair_ticket.epoch, pair_ticket.pairs, pair_ticket.joins);
++                }
++            }
++            if (gate_shadow) {
++                gate_shadow->finish();
+             }
+         }
+ 
+@@ -6486,6 +6707,13 @@
+         }
+     }
+ #endif // USE_CUDA_GRAPH
++
++    if (use_cuda_graph && dense_paired_enabled()) {
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            dense_n3_require(dense_paired_node_index(cgraph->nodes[i]) < 0,
++                    "paired4096 selected node would enter CUDA graph capture or replay");
++        }
++    }
+ 
+     if (use_cuda_graph && cuda_graph_update_required) {
+         // Start CUDA graph capture
+--- a/mmvq.cu
++++ b/mmvq.cu
+@@ -2288,6 +2288,22 @@
+     return cudaGetLastError();
+ }
+ 
++cudaError_t dense_recurrent_gate_970_launch(
++        const void * weight, const void * q8, float * dst, cudaStream_t stream) {
++    constexpr uint32_t rows = 6144;
++    constexpr uint32_t pitch = 160;
++    const ggml_cuda_kernel_launch_params lp(dim3(rows / 4, 1, 1), dim3(32, 1, 1), 0, stream);
++    const uint3 ratio = init_fastdiv_values(1);
++    const ggml_cuda_mm_fusion_args_device unfused{};
++    ggml_cuda_kernel_launch(
++            mul_mat_vec_q<GGML_TYPE_Q4_0, 3, false, false, false, false, mmvq_sm52_aligned_q4_down>, lp,
++            weight, q8, static_cast<const int32_t *>(nullptr), unfused, dst, 5120u,
++            make_uint3(0, 0, 0), pitch, pitch, rows,
++            ratio, rows * pitch, 3 * pitch, 3 * rows,
++            ratio, rows * pitch, 3 * pitch, 3 * rows, 0u);
++    return cudaGetLastError();
++}
++
+ static bool dense_n3_glu_aligned_weights(const ggml_tensor * gate, const ggml_tensor * up,
+                                          int device_id) {
+     if (!gate || !up || !gate->data || !up->data || gate->data == up->data ||
+@@ -2630,13 +2646,31 @@
+             const auto dims = calc_launch_params<GGML_TYPE_Q4_0>(3, ne01, 1, 1, 32, get_device_table_id(device.cc));
+             const ggml_cuda_kernel_launch_params lp(dims.first, dims.second, 0, stream);
+             const uint3 ratio = init_fastdiv_values(1);
++            static const bool gate_shadow = [] {
++                const char * flag = getenv("GGML_CUDA_DENSE_N3_RECURRENT_GATE_SHADOW");
++                return flag && strcmp(flag, "1") == 0;
++            }();
++            static const bool gate_audit = !gate_shadow && [] {
++                const char * flag = getenv("GGML_CUDA_DENSE_N3_RECURRENT_GATE_REPLACE");
++                return flag && (strcmp(flag, "0") == 0 || strcmp(flag, "1") == 0);
++            }();
++            if ((gate_shadow || gate_audit) && aligned_qkv) {
++                dense_recurrent_gate_970_dispatch(ctx, dst, src1, src1_q8_1, q8_1_size, dst_d, true, stream);
++            }
+             mmvq_hist_count(GGML_TYPE_Q4_0, 3, 1);
++            if (gate_audit && hot_site == dense_n3_hot_site::recurrent_gate &&
++                    dense_recurrent_gate_970_publish(ctx, dst, src1, dst_d, stream)) {
++                return;
++            }
+             ggml_cuda_kernel_launch(
+                 mul_mat_vec_q<GGML_TYPE_Q4_0, 3, false, false, false, false, mmvq_sm52_aligned_q4_down>, lp,
+                 src0->data, static_cast<const void *>(src1_q8_1), ids_d, fusion_local, dst_d, uint32_t(ne00),
+                 make_uint3(0, 0, 0), uint32_t(s01), uint32_t(stride_col_y), uint32_t(stride_col_dst),
+                 ratio, uint32_t(s02), uint32_t(stride_channel_y), uint32_t(stride_channel_dst),
+                 ratio, uint32_t(s03), uint32_t(s13), uint32_t(s3), uint32_t(ids_stride));
++            if (gate_shadow && hot_site == dense_n3_hot_site::recurrent_gate) {
++                dense_recurrent_gate_970_dispatch(ctx, dst, src1, src1_q8_1, q8_1_size, dst_d, false, stream);
++            }
+             return;
+         }
+     }

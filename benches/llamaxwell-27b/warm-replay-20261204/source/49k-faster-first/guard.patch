@@ -1,0 +1,15 @@
+--- c72/dense27-local-qk-host.inc
++++ candidate/dense27-local-qk-host.inc
+@@ -147,7 +147,11 @@
+         : ctx(backend), previous(current) {
+         current = this;
+         const auto *gate = recurrent_gate_current;
+-        if (previous || !direct || !gate || gate->mode != RecurrentGateMode::replace || !gate->mirror ||
++        // The incumbent stock audit binds the same real 48-site target graph
++        // without allocating GTX recurrent mirrors. Keep the measured replace path.
++        const bool audited = gate && ((gate->mode == RecurrentGateMode::stock && !gate->mirror) ||
++                (gate->mode == RecurrentGateMode::replace && gate->mirror));
++        if (previous || !direct || !audited ||
+                 gate->backend != &ctx || ctx.device != main_gpu || ctx.curr_stream_no != 0 ||
+                 ggml_cuda_info().devices[ctx.device].cc != 520) return;
+         stream = backend.stream();

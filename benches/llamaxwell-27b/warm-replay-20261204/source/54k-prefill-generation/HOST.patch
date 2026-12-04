@@ -1,0 +1,289 @@
+--- a/ggml/src/ggml-cuda/dense27-local-qk-host.inc
++++ b/ggml/src/ggml-cuda/dense27-local-qk-host.inc
+@@ -1,27 +1,45 @@
+ namespace dense27_local_qk {
+ 
+-static Mode mode() {
+-    static const Mode value = [] {
+-        const char *env = getenv("GGML_CUDA_DENSE27_N3_LOCAL_QK");
+-        if (env && strcmp(env, "1") == 0) return Mode::shadow;
+-        if (env && strcmp(env, "2") == 0) return Mode::replace;
+-        return Mode::stock;
+-    }();
++namespace {
++
++struct Selector {
++    Mode mode;
++    bool audit;
++
++    bool active() const { return audit || mode != Mode::stock; }
++};
++
++static Selector read_selector(const char *mode_name, const char *audit_name) {
++    const char *mode = getenv(mode_name);
++    const char *audit = getenv(audit_name);
++    return {mode && strcmp(mode, "1") == 0 ? Mode::shadow :
++            mode && strcmp(mode, "2") == 0 ? Mode::replace : Mode::stock,
++            audit && strcmp(audit, "1") == 0};
++}
++
++static const Selector &short_selector() {
++    static const Selector value = read_selector(
++            "GGML_CUDA_DENSE27_N3_LOCAL_QK", "GGML_CUDA_DENSE27_N3_LOCAL_QK_AUDIT");
+     return value;
+ }
+ 
++static const Selector &long_selector() {
++    static const Selector value = read_selector(
++            "GGML_CUDA_DENSE27_N3_LOCAL_QK_R54272", "GGML_CUDA_DENSE27_N3_LOCAL_QK_R54272_AUDIT");
++    return value;
++}
++
++} // namespace
++
+ bool observing() {
+-    static const bool enabled = [] {
+-        const char *env = getenv("GGML_CUDA_DENSE27_N3_LOCAL_QK_AUDIT");
+-        return mode() != Mode::stock || (env && strcmp(env, "1") == 0);
+-    }();
++    static const bool enabled = short_selector().active() || long_selector().active();
+     return enabled;
+ }
+ 
+ namespace {
+ 
+ struct Allocation {
+-    Scratch scratch{};
++    Scratch scratch[2]{};
+     cudaStream_t stream = nullptr;
+ };
+ 
+@@ -29,7 +47,7 @@
+ static std::atomic<bool> allocation_claimed{false};
+ 
+ static bool scratch_enabled() {
+-    return mode() != Mode::stock;
++    return short_selector().mode != Mode::stock || long_selector().mode != Mode::stock;
+ }
+ 
+ struct AllocationClaim {
+@@ -46,23 +64,26 @@
+     while (allocation_claimed.load(std::memory_order_seq_cst)) sched_yield();
+ }
+ 
+-static Scratch acquire(const ggml_backend_cuda_context &ctx, cudaStream_t stream) {
++static Scratch acquire(const ggml_backend_cuda_context &ctx, cudaStream_t stream, int rows, Mode mode) {
+     const AllocationClaim claim;
+     if (!claim.owned || ggml_cuda_lock_counter.load(std::memory_order_seq_cst) != 0) return {};
+     auto &allocation = allocations[&ctx];
+-    if (allocation.scratch.base == nullptr) {
+-        const size_t bytes = mode() == Mode::shadow ? Scratch::shadow_bytes : Scratch::score_bytes;
+-        const cudaError_t status = cudaMalloc(&allocation.scratch.base, bytes);
++    if (allocation.stream && allocation.stream != stream) return {};
++    auto &scratch = allocation.scratch[rows == long_rows];
++    if (scratch.base == nullptr) {
++        scratch.rows = rows;
++        const size_t bytes = scratch.bytes(mode);
++        const cudaError_t status = cudaMalloc(&scratch.base, bytes);
+         if (status == cudaErrorMemoryAllocation) {
+             (void)cudaGetLastError();
+-            allocations.erase(&ctx);
++            if (!allocation.stream) allocations.erase(&ctx);
+             return {};
+         }
+         CUDA_CHECK(status);
+         allocation.stream = stream;
+         GGML_LOG_INFO("dense27_n3_local_qk scratch_bytes=%zu device=%d stream=0\n", bytes, ctx.device);
+     }
+-    return allocation.stream == stream ? allocation.scratch : Scratch{};
++    return scratch;
+ }
+ 
+ static void release(const ggml_backend_cuda_context &ctx) noexcept {
+@@ -74,7 +95,9 @@
+         if (it != allocations.end()) {
+             ggml_cuda_set_device(ctx.device);
+             CUDA_CHECK(cudaStreamSynchronize(it->second.stream));
+-            CUDA_CHECK(cudaFree(it->second.scratch.base));
++            for (const Scratch &scratch : it->second.scratch) {
++                if (scratch.base) CUDA_CHECK(cudaFree(scratch.base));
++            }
+             allocations.erase(it);
+         }
+     } catch (...) {
+@@ -121,6 +144,20 @@
+ 
+ struct Evaluation;
+ static thread_local Evaluation *current = nullptr;
++
++constexpr uint8_t guard_byte = 0xa5;
++constexpr uint32_t guard_word = 0xa5a5a5a5;
++constexpr size_t guard_bytes = guard_words * sizeof(uint32_t);
++constexpr int shadow_guards = 6;
++
++static std::array<uint32_t *, shadow_guards> guards(Scratch scratch) {
++    return {static_cast<uint32_t *>(scratch.base),
++            reinterpret_cast<uint32_t *>(scratch.scores() + score_words(scratch.rows)),
++            scratch.flags() + flag_words(scratch.rows),
++            reinterpret_cast<uint32_t *>(scratch.partial() + partial_words),
++            reinterpret_cast<uint32_t *>(scratch.ml() + ml_pairs),
++            scratch.mismatch() + 1};
++}
+ 
+ struct Evaluation {
+     const ggml_backend_cuda_context &ctx;
+@@ -147,8 +184,7 @@
+         : ctx(backend), previous(current) {
+         current = this;
+         const auto *gate = recurrent_gate_current;
+-        // The incumbent stock audit binds the same real 48-site target graph
+-        // without allocating GTX recurrent mirrors. Keep the measured replace path.
++        // Bind the incumbent stock audit without allocating its GTX gate mirror.
+         const bool audited = gate && ((gate->mode == RecurrentGateMode::stock && !gate->mirror) ||
+                 (gate->mode == RecurrentGateMode::replace && gate->mirror));
+         if (previous || !direct || !audited ||
+@@ -205,9 +241,24 @@
+     void finish() const {
+         if (seen == 0) return;
+         uint32_t mismatch = 0;
++        std::array<uint32_t, shadow_guards * guard_words> guard_readback{};
+         if (shadow != 0) {
+             CUDA_CHECK(cudaMemcpyAsync(&mismatch, scratch.mismatch(), sizeof(mismatch), cudaMemcpyDeviceToHost, stream));
++            if (scratch.rows == long_rows) {
++                const auto locations = guards(scratch);
++                for (int i = 0; i < shadow_guards; ++i) {
++                    CUDA_CHECK(cudaMemcpyAsync(guard_readback.data() + i * guard_words, locations[i],
++                            guard_bytes, cudaMemcpyDeviceToHost, stream));
++                }
++            }
+             CUDA_CHECK(cudaStreamSynchronize(stream));
++            if (scratch.rows == long_rows) {
++                const bool valid = std::all_of(guard_readback.begin(), guard_readback.end(),
++                        [](uint32_t word) { return word == guard_word; });
++                GGML_LOG_INFO("dense27_n3_local_qk guard_evaluation=%" PRIu64 " guards=%zu valid=%d\n",
++                        gate_id, guard_readback.size(), int(valid));
++                if (!valid) GGML_ABORT("dense27_n3_local_qk R54272 scratch guard mismatch");
++            }
+         }
+         GGML_LOG_INFO("dense27_n3_local_qk evaluation=%" PRIu64 " rows=%" PRId64 " splits=%d queries=%d "
+                 "bound=%d reason=%s fd=%d mixed=%d eligible=%d stock=%d shadow=%d replaced=%d fallback=%d mismatch=%u\n",
+@@ -236,18 +287,20 @@
+         ++eval->mixed;
+     }
+ 
++    const auto &selector = r == long_rows ? long_selector() : short_selector();
+     const bool eligible = eval->bound && stream == eval->stream && ctx.curr_stream_no == 0 &&
+-            dst->src[3] == eval->mask && r == rows && g == group && n == queries && h == heads && ns == 1 &&
++            dst->src[3] == eval->mask && supported_rows(r) && selector.active() &&
++            g == group && n == queries && h == heads && ns == 1 &&
+             splits_count == splits && exact_layout &&
+             std::find(eval->sites.begin(), eval->sites.end(), dst) != eval->sites.end();
+     if (eligible) ++eval->eligible;
+-    const Mode selected = eligible ? mode() : Mode::stock;
++    const Mode selected = eligible ? selector.mode : Mode::stock;
+     if (selected == Mode::stock) {
+         ++eval->stock;
+         return {};
+     }
+ 
+-    if (!eval->scratch.base) eval->scratch = acquire(ctx, stream);
++    if (!eval->scratch.base) eval->scratch = acquire(ctx, stream, int(r), selected);
+     if (!eval->scratch.base) {
+         ++eval->fallback;
+         ++eval->stock;
+@@ -256,6 +309,11 @@
+     if (selected == Mode::shadow) {
+         if (eval->shadow++ == 0) {
+             CUDA_CHECK(cudaMemsetAsync(eval->scratch.mismatch(), 0, sizeof(uint32_t), stream));
++            if (r == long_rows) {
++                for (auto *location : guards(eval->scratch)) {
++                    CUDA_CHECK(cudaMemsetAsync(location, guard_byte, guard_bytes, stream));
++                }
++            }
+         }
+         ++eval->stock;
+     } else {
+--- a/ggml/src/ggml-cuda/dense27-local-qk.cuh
++++ b/ggml/src/ggml-cuda/dense27-local-qk.cuh
+@@ -3,7 +3,8 @@
+ // Private trial. This header is included only by the two CUDA translation units.
+ namespace dense27_local_qk {
+ 
+-inline constexpr int rows = 49664;
++inline constexpr int short_rows = 49664;
++inline constexpr int long_rows = 54272;
+ inline constexpr int splits = 24;
+ inline constexpr int heads = 4;
+ inline constexpr int group = 6;
+@@ -11,31 +12,47 @@
+ inline constexpr int dimension = 256;
+ inline constexpr int tile = 128;
+ inline constexpr int q_per_head = group * queries;
+-inline constexpr int flag_words = heads * (rows / tile);
+-inline constexpr int score_words = flag_words * q_per_head * tile;
+ inline constexpr int partial_words = splits * heads * q_per_head * dimension;
+ inline constexpr int ml_pairs = splits * heads * q_per_head;
+ inline constexpr int output_words = heads * q_per_head * dimension;
++inline constexpr int guard_words = 4;
++
++inline constexpr bool supported_rows(int64_t rows) {
++    return rows == short_rows || rows == long_rows;
++}
++
++inline constexpr int flag_words(int rows) { return heads * (rows / tile); }
++inline constexpr int score_words(int rows) { return flag_words(rows) * q_per_head * tile; }
++inline constexpr size_t score_bytes(int rows) { return (score_words(rows) + flag_words(rows)) * sizeof(uint32_t); }
++inline constexpr size_t shadow_tail_bytes =
++        (partial_words + output_words + 1) * sizeof(uint32_t) + ml_pairs * sizeof(float2);
+ 
+ enum class Mode { stock, shadow, replace };
+ 
+ struct __attribute__((visibility("hidden"))) Scratch {
+     void *base = nullptr;
++    int rows = short_rows;
+ 
+-    float *scores() const { return static_cast<float *>(base); }
+-    uint32_t *flags() const { return reinterpret_cast<uint32_t *>(scores() + score_words); }
+-    float *partial() const { return reinterpret_cast<float *>(flags() + flag_words); }
+-    float2 *ml() const { return reinterpret_cast<float2 *>(partial() + partial_words); }
+-    float *output() const { return reinterpret_cast<float *>(ml() + ml_pairs); }
++    int guard() const { return rows == long_rows ? guard_words : 0; }
++    float *scores() const { return static_cast<float *>(base) + guard(); }
++    uint32_t *flags() const { return reinterpret_cast<uint32_t *>(scores() + score_words(rows)) + guard(); }
++    float *partial() const { return reinterpret_cast<float *>(flags() + flag_words(rows) + guard()); }
++    float2 *ml() const { return reinterpret_cast<float2 *>(partial() + partial_words + guard()); }
++    float *output() const { return reinterpret_cast<float *>(ml() + ml_pairs) + guard(); }
+     uint32_t *mismatch() const { return reinterpret_cast<uint32_t *>(output() + output_words); }
+ 
+-    static constexpr size_t score_bytes = (score_words + flag_words) * sizeof(uint32_t);
+-    static constexpr size_t shadow_bytes = score_bytes + (partial_words + output_words + 1) * sizeof(uint32_t) +
+-                                           ml_pairs * sizeof(float2);
++    size_t bytes(Mode mode) const {
++        const bool shadow = mode == Mode::shadow;
++        return score_bytes(rows) + (shadow ? shadow_tail_bytes : 0) +
++               guard() * (shadow ? 6 : 3) * sizeof(uint32_t);
++    }
+ };
+ 
+-static_assert(Scratch::score_bytes == 14309440);
+-static_assert(Scratch::score_bytes % alignof(float2) == 0);
++static_assert(score_bytes(short_rows) == 14309440);
++static_assert(score_bytes(long_rows) == 15637120);
++static_assert(score_bytes(short_rows) % alignof(float2) == 0);
++static_assert(score_bytes(long_rows) % alignof(float2) == 0);
++static_assert((guard_words * sizeof(uint32_t)) % alignof(float2) == 0);
+ 
+ struct __attribute__((visibility("hidden"))) Dispatch {
+     Mode mode = Mode::stock;
+--- a/ggml/src/ggml-cuda/fattn-dec.cu
++++ b/ggml/src/ggml-cuda/fattn-dec.cu
+@@ -405,7 +405,8 @@
+     constexpr size_t kv_slot_bytes = 131072 * kv_token_bytes;
+     return FD_AV == 3 && FD_MINB == 2 && FD_ILP == 0 && dst->op_params[4] == 0 &&
+             p.scale_log2 == (1.0f / 16.0f) * 1.4426950408889634f &&
+-            dst->ne[3] == 1 && mask->ne[0] == dense27_local_qk::rows && mask->ne[1] == dense27_local_qk::queries &&
++            dst->ne[3] == 1 && mask->ne[0] == dst->src[1]->ne[1] &&
++            dense27_local_qk::supported_rows(mask->ne[0]) && mask->ne[1] == dense27_local_qk::queries &&
+             mask->ne[2] == 1 && mask->ne[3] == 1 && ggml_is_contiguous(mask) &&
+             p.nbq1 == q_token_bytes && p.nbq2 == q_head_bytes &&
+             p.nbq3 == dense27_local_qk::queries * q_token_bytes &&
