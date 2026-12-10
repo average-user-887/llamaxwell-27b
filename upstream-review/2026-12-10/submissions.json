@@ -1,0 +1,41 @@
+{
+  "upstream": "ggml-org/llama.cpp",
+  "base_branch": "master",
+  "base_commit": "757b728aa93d7d14052e14abc0d2badb9f4ff380",
+  "base_tree": "c4ae9f4daad481c276da038139ebd6060bb49212",
+  "intended_fork": "average-user-887/llama.cpp",
+  "validation": "Static source and diff review only. No new builds, tests, benchmarks, or runtime qualification.",
+  "publication": "HOLD: Do not publish any upstream PR until OAI dot has reviewed the prepared changes. After review, submit at most the SM52 draft first; retain Pascal changes as prepared branches under upstream's one-open-PR rule for new contributors.",
+  "changes": [
+    {
+      "title": "cuda : use packed 16-bit multiply-adds for Q4_0 MMVQ on SM52",
+      "branch": "upstream/sm52-q4-xmad",
+      "local_commit": "eec608c705d135cbf65f0187fa173c443f980666",
+      "body_file": "01-sm52-xmad-pr.md",
+      "patch_file": "01-sm52-xmad.patch",
+      "files": ["ggml/src/ggml-cuda/mmvq.cu", "tests/test-backend-ops.cpp"],
+      "draft": true,
+      "publish_first": true
+    },
+    {
+      "title": "cuda : widen Q4_K and Q5_K MMVQ weight reads on SM61",
+      "branch": "upstream/sm61-wide-mmvq",
+      "local_commit": "7cce4d0da9a687b83d1ce118ef3c12f35dad0f57",
+      "body_file": "02-sm61-wide-mmvq-pr.md",
+      "patch_file": "02-sm61-wide-mmvq.patch",
+      "files": ["ggml/src/ggml-cuda/mmvq.cu", "tests/test-backend-ops.cpp"],
+      "draft": true,
+      "publish_first": false
+    },
+    {
+      "title": "cuda : pack small-query attention KV scratch on SM61",
+      "branch": "upstream/sm61-attention-kv",
+      "local_commit": "b9a8d1ebd45a426d437519af247cb4a51fca820a",
+      "body_file": "03-sm61-attention-pr.md",
+      "patch_file": "03-sm61-attention.patch",
+      "files": ["ggml/src/ggml-cuda/fattn-common.cuh", "ggml/src/ggml-cuda/fattn-tile.cuh"],
+      "draft": true,
+      "publish_first": false
+    }
+  ]
+}

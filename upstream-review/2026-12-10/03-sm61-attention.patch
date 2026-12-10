@@ -1,0 +1,180 @@
+From b9a8d1ebd45a426d437519af247cb4a51fca820a Mon Sep 17 00:00:00 2001
+From: average-user-887 <317031365+average-user-887@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:57:13 +0100
+Subject: [PATCH] cuda : pack small-query attention KV scratch on SM61
+
+Use packed F16 scratch for 128- and 256-dimension tiles while keeping FP32 arithmetic, existing alignment requirements, and current launch geometry.
+
+Assisted-by: ChatGPT
+---
+ ggml/src/ggml-cuda/fattn-common.cuh |  5 +++
+ ggml/src/ggml-cuda/fattn-tile.cuh   | 69 ++++++++++++++++++++++-------
+ 2 files changed, 58 insertions(+), 16 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 98b7308..7e17bef 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -840,7 +840,12 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
+                         dst = tile_KV + i*stride_tile + k*cpy_ne;
+                     }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
++                    // The Pascal FP32 tile path also accepts KV views with only 8-byte alignment.
++                    ggml_cuda_memcpy_1<cpy_nb, 8>(dst, src);
++#else
+                     ggml_cuda_memcpy_1<cpy_nb>(dst, src);
++#endif
+                 }
+             }
+         };
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 83eb95e..a946092 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -387,11 +387,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+ 
+ // Function that performs a single iteration in for the KQ matrix multiplication:
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
+-    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
++    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_Q_tmp, typename T_KV_tmp, typename T_K>
+ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+-        T_vec_dot   * const Q_tmp,
++        T_Q_tmp     * const Q_tmp,
+         const T_K   * const __restrict__ K_h2,
+-        T_vec_dot   * const KV_tmp,
++        T_KV_tmp    * const KV_tmp,
+         const int stride_K2,
+         const int k_VKQ_0,
+         const int k_VKQ_sup,
+@@ -405,8 +405,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
+     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
+ 
+-    constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
+-    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
++    constexpr int stride_tile_K = std::is_same_v<T_KV_tmp, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
++    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_KV_tmp>
+         (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+     __syncthreads();
+ 
+@@ -431,7 +431,18 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+ #ifdef FAST_FP16_AVAILABLE
+             ggml_cuda_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K/2 + cpy_ne) + k_KQ_1]);
+ #else
+-            ggml_cuda_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K   + cpy_ne) + k_KQ_1]);
++            if constexpr (std::is_same_v<T_KV_tmp, half2>) {
++                __align__(8) half2 tmp[cpy_ne/2];
++                ggml_cuda_memcpy_1<cpy_nb/2>(tmp, &KV_tmp[i_KQ*stride_tile_K + k_KQ_1/2]);
++#pragma unroll
++                for (int k = 0; k < cpy_ne/2; ++k) {
++                    const float2 val = __half22float2(tmp[k]);
++                    K_k[i_KQ_0/(np*warp_size)][2*k + 0] = val.x;
++                    K_k[i_KQ_0/(np*warp_size)][2*k + 1] = val.y;
++                }
++            } else {
++                ggml_cuda_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K + cpy_ne) + k_KQ_1]);
++            }
+ #endif // FAST_FP16_AVAILABLE
+         }
+ #pragma unroll
+@@ -464,9 +475,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+ 
+ // Function that performs a single iteration of the main loop over up to nbatch_fa tokens.
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
+-    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_KQ, typename T_acc, typename T_K, typename T_V>
++    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_Q_tmp, typename T_KV_tmp, typename T_KQ, typename T_acc, typename T_K, typename T_V>
+ static __device__ __forceinline__ void flash_attn_tile_iter(
+-        T_vec_dot * const Q_tmp,
++        T_Q_tmp   * const Q_tmp,
+         const T_K * const __restrict__ K_h2,
+         const T_V * const __restrict__ V_h2,
+         const half  * const __restrict__ mask,
+@@ -474,7 +485,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+         const float logit_softcap,
+         const float slope,
+         T_KQ      * const KQ,
+-        T_vec_dot * const KV_tmp,
++        T_KV_tmp  * const KV_tmp,
+         const int stride_K2,
+         const int stride_V2,
+         const int stride_mask,
+@@ -630,10 +641,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+     constexpr int nbatch_V = (DV % nbatch_K == 0 ? nbatch_K : nbatch_K*2/3) * nbatch_fa / DV; // Number of V columns that fit in SRAM for K.
+     static_assert(nbatch_fa % nbatch_V == 0, "bad nbatch_V");
+     static_assert(nbatch_V % np == 0, "bad nbatch_V");
+-    constexpr int stride_tile_V = std::is_same_v<T_vec_dot, half2> ? DV/2 : DV;
++    constexpr int stride_tile_V = std::is_same_v<T_KV_tmp, half2> ? DV/2 : DV;
+ #pragma unroll
+     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
+-        flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
++        flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_KV_tmp>
+             (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
+         __syncthreads();
+ 
+@@ -675,10 +686,23 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+             __align__(16) float2 V_k[(DVp/2)/warp_size];
+             __align__(16) float  KQ_k[cpw];
+ 
+-            constexpr int cpy_ne_D = cpy_ne < DVp/warp_size ? cpy_ne : DVp/warp_size;
++            if constexpr (std::is_same_v<T_KV_tmp, half2>) {
++                __align__(16) half2 tmp[(DVp/2)/warp_size];
++                constexpr int cpy_ne_D = cpy_ne/2 < (DVp/2)/warp_size ? cpy_ne/2 : (DVp/2)/warp_size;
+ #pragma unroll
+-            for (int i0 = 0; i0 < DVp; i0 += warp_size*cpy_ne_D) {
+-                ggml_cuda_memcpy_1<cpy_ne_D*4>(&V_k[i0/(2*warp_size)], &KV_tmp[(k1 + threadIdx.y % np)*DV + i0 + threadIdx.x*cpy_ne_D]);
++                for (int i0 = 0; i0 < DVp/2; i0 += warp_size*cpy_ne_D) {
++                    ggml_cuda_memcpy_1<cpy_ne_D*4>(tmp + i0/warp_size, &KV_tmp[(k1 + threadIdx.y % np)*(DV/2) + i0 + threadIdx.x*cpy_ne_D]);
++                }
++#pragma unroll
++                for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
++                    V_k[i0/warp_size] = __half22float2(tmp[i0/warp_size]);
++                }
++            } else {
++                constexpr int cpy_ne_D = cpy_ne < DVp/warp_size ? cpy_ne : DVp/warp_size;
++#pragma unroll
++                for (int i0 = 0; i0 < DVp; i0 += warp_size*cpy_ne_D) {
++                    ggml_cuda_memcpy_1<cpy_ne_D*4>(&V_k[i0/(2*warp_size)], &KV_tmp[(k1 + threadIdx.y % np)*DV + i0 + threadIdx.x*cpy_ne_D]);
++                }
+             }
+ #pragma unroll
+             for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; jc_VKQ_0 += KQ_cs) {
+@@ -829,8 +853,20 @@ static __global__ void flash_attn_tile(
+     __shared__ half  KQ[ncols * nbatch_fa];
+     __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
+ #else
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
++    constexpr bool use_half_kv = ((DKQ == 128 && DV == 128) || (DKQ == 256 && DV == 256)) &&
++                                ncols <= 8 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 &&
++                                !bias_indexed && !use_kv_rows && !use_sparse;
++#else
++    constexpr bool use_half_kv = false;
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
++    using T_KV_tmp = std::conditional_t<use_half_kv, half2, float>;
++    constexpr size_t kv_tmp_size = use_half_kv ? nbatch_fa*(nbatch_K/2 + cpy_ne) + (DVp - DV)/2
++                                             : nbatch_fa*(nbatch_K   + cpy_ne) + (DVp - DV);
++    // The final cross-warp reduction reuses this buffer for FP32 partial sums.
++    constexpr size_t kv_combine_size = np > 1 ? nwarps*DVp*sizeof(float)/sizeof(T_KV_tmp) : 0;
+     __shared__ float Q_tmp[ncols * DKQ];
+-    __shared__ float KV_tmp[nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
++    __shared__ T_KV_tmp KV_tmp[kv_tmp_size > kv_combine_size ? kv_tmp_size : kv_combine_size];
+     __shared__ float KQ[ncols * nbatch_fa];
+     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
+ #endif // FAST_FP16_AVAILABLE
+@@ -927,11 +963,12 @@ static __global__ void flash_attn_tile(
+ 
+     if constexpr (np > 1) {
+         static_assert(cpw == 1, "bad cpw");
+-        static_assert(nbatch_fa*nbatch_K >= nwarps*DVp, "KV_tmp too small");
+ 
+ #ifdef FAST_FP16_AVAILABLE
++        static_assert(sizeof(KV_tmp) >= nwarps*DVp*sizeof(half), "KV_tmp too small");
+         half2 * VKQ_combine    = (half2 *) KV_tmp;
+ #else
++        static_assert(sizeof(KV_tmp) >= nwarps*DVp*sizeof(float), "KV_tmp too small");
+         float * VKQ_combine    = (float *) KV_tmp;
+ #endif // FAST_FP16_AVAILABLE
+         float * KQ_sum_combine = (float *) Q_tmp;
+-- 
+2.56.1
+
